@@ -1396,3 +1396,36 @@ fn main() -> eframe::Result<()> {
         Box::new(|_cc| Ok(Box::new(WorldForgeApp::default()))),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_quad_near_z_interpolates_crossing_edges() {
+        let poly = [
+            [-1.0, -1.0, 0.1],  // behind near_z = 0.25
+            [1.0, -1.0, 0.1],   // behind near_z = 0.25
+            [1.0, 1.0, 1.0],    // in front
+            [-1.0, 1.0, 1.0],   // in front
+        ];
+        let clipped = clip_quad_near_z(&poly, 0.25);
+        assert!(clipped.len() >= 3);
+        assert!(clipped.iter().all(|p| p[2] >= 0.25 - 1e-5));
+    }
+
+    #[test]
+    fn quad_is_backfacing_cam_detects_outward_vs_inward_winding() {
+        // Outward-wound +Z quad in front of camera (eye at origin, looking +Z)
+        let outward = [
+            [-0.5, -0.5, 4.0],
+            [0.5, -0.5, 4.0],
+            [0.5, 0.5, 4.0],
+            [-0.5, 0.5, 4.0],
+        ];
+        let inward = [outward[1], outward[0], outward[3], outward[2]];
+        // Cross product (p1 - p0) x (p2 - p0) · center > 0 for this fixture's winding.
+        assert!(quad_is_backfacing_cam(&outward));
+        assert!(!quad_is_backfacing_cam(&inward));
+    }
+}
