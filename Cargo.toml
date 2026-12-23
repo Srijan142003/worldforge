@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wf-core",
+    "crates/wf-client",
+    "crates/wf-sync",
+]

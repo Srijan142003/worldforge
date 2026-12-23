@@ -1,0 +1,106 @@
+{
+  "schema_version": 2,
+  "meta": {
+    "name": "SkySpire Ascent",
+    "mode": "parkour_3d",
+    "max_players": 8,
+    "tick_rate": 20,
+    "round_seconds": 240
+  },
+  "world": {
+    "chunk_size": 16,
+    "bounds_chunks": [2, 2, 2],
+    "palette": {
+      "0": "air",
+      "1": "stone",
+      "2": "boost_pad",
+      "3": "hazard",
+      "4": "goal"
+    },
+    "fills": [
+      { "from": [0, 0, 0], "to": [31, 0, 31], "material": 1 },
+      { "from": [12, 0, 12], "to": [19, 0, 19], "material": 3 },
+
+      { "from": [4, 1, 22], "to": [9, 1, 27], "material": 1 },
+      { "from": [10, 1, 23], "to": [12, 1, 26], "material": 2 },
+
+      { "from": [14, 2, 22], "to": [21, 2, 26], "material": 1 },
+      { "from": [22, 2, 21], "to": [25, 2, 24], "material": 1 },
+      { "from": [22, 2, 16], "to": [25, 2, 20], "material": 2 },
+
+      { "from": [22, 3, 9], "to": [26, 3, 14], "material": 1 },
+      { "from": [17, 3, 8], "to": [21, 3, 11], "material": 1 },
+
+      { "from": [10, 4, 6], "to": [15, 4, 10], "material": 1 },
+      { "from": [6, 4, 9], "to": [9, 4, 13], "material": 2 },
+
+      { "from": [6, 5, 15], "to": [10, 5, 20], "material": 1 },
+      { "from": [11, 5, 15], "to": [13, 5, 18], "material": 1 },
+
+      { "from": [13, 6, 12], "to": [18, 6, 17], "material": 1 },
+      { "from": [14, 6, 13], "to": [17, 6, 16], "material": 4 },
+
+      { "from": [14, 1, 14], "to": [14, 5, 14], "material": 1 },
+      { "from": [17, 1, 14], "to": [17, 5, 14], "material": 1 },
+      { "from": [14, 1, 17], "to": [14, 5, 17], "material": 1 },
+      { "from": [17, 1, 17], "to": [17, 5, 17], "material": 1 }
+    ],
+    "spawns": [
+      { "pos": [6.5, 2.0, 24.5], "team": "a" },
+      { "pos": [24.0, 4.0, 11.5], "team": "b" }
+    ],
+    "archetypes": [
+      {
+        "id": "strider",
+        "label": "Fast Strider",
+        "speed": 7.5,
+        "radius": 0.45,
+        "height": 1.75,
+        "color": "#38bdf8",
+        "abilities": ["dash", "double_jump"]
+      },
+      {
+        "id": "bastion",
+        "label": "Heavy Bastion",
+        "speed": 4.5,
+        "radius": 0.6,
+        "height": 2.0,
+        "color": "#f97316",
+        "abilities": ["shield"]
+      }
+    ],
+    "entities": [
+      {
+        "id": "core_1",
+        "kind": "pickup",
+        "pos": [18.0, 3.0, 24.0],
+        "tag": "energy_core"
+      },
+      {
+        "id": "core_2",
+        "kind": "pickup",
+        "pos": [12.5, 5.0, 8.0],
+        "tag": "energy_core"
+      },
+      {
+        "id": "core_3",
+        "kind": "pickup",
+        "pos": [8.0, 6.0, 17.5],
+        "tag": "energy_core"
+      },
+      {
+        "id": "npc_guide",
+        "kind": "npc",
+        "pos": [7.5, 2.0, 23.0],
+        "tag": "Guide: Chain the cyan boost pads with double-jumps to climb the spiral spire!"
+      },
+      {
+        "id": "npc_keeper",
+        "kind": "npc",
+        "pos": [24.0, 4.0, 12.5],
+        "tag": "Keeper: Halfway up! Follow the north ledge to reach the summit goal."
+      }
+    ]
+  },
+  "rules_rhai": "// on_pickup: bonus_score=2; boost_sec=2.5; log=\"Ascent surge active!\""
+}
