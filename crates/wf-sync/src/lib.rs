@@ -210,3 +210,4 @@ mod tests {
         assert_eq!(sim.selected_archetype, 1);
     }
 }
+pub mod entity_sync;

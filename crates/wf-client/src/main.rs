@@ -1,3 +1,4 @@
+mod character_studio;
 use eframe::egui;
 use std::fs;
 use wf_core::{
