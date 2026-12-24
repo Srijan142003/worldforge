@@ -53,9 +53,9 @@ impl RenderFrame {
             .map(|a| a.label.clone())
             .unwrap_or_else(|| "Default".to_string());
 
-        let size_x = (sim.spec.world.chunk_size * sim.spec.world.bounds_chunks[0]).min(32);
+        let size_x = (sim.spec.world.chunk_size * sim.spec.world.bounds_chunks[0]).min(96);
         let max_y = (sim.spec.world.chunk_size * sim.spec.world.bounds_chunks[1] - 1).max(0);
-        let size_z = (sim.spec.world.chunk_size * sim.spec.world.bounds_chunks[2]).min(32);
+        let size_z = (sim.spec.world.chunk_size * sim.spec.world.bounds_chunks[2]).min(96);
 
         Self {
             world_name: sim.spec.meta.name.clone(),
@@ -200,7 +200,7 @@ struct RigQuad {
     depth_key: f32,
 }
 
-fn entity_occluded_by_wall(sim: &CpuSim3D, eye: [f32; 3], target: [f32; 3]) -> bool {
+fn ray_blocked_by_solid(sim: &CpuSim3D, eye: [f32; 3], target: [f32; 3]) -> bool {
     let dx = target[0] - eye[0];
     let dy = target[1] - eye[1];
     let dz = target[2] - eye[2];
@@ -208,7 +208,7 @@ fn entity_occluded_by_wall(sim: &CpuSim3D, eye: [f32; 3], target: [f32; 3]) -> b
     if dist <= 0.6 {
         return false;
     }
-    let steps = ((dist * 4.0).ceil() as i32).clamp(1, 256);
+    let steps = ((dist * 4.0).ceil() as i32).clamp(1, 320);
     for i in 1..steps {
         let t = (i as f32) / (steps as f32);
         let x = (eye[0] + dx * t).floor() as i32;
@@ -219,6 +219,12 @@ fn entity_occluded_by_wall(sim: &CpuSim3D, eye: [f32; 3], target: [f32; 3]) -> b
         }
     }
     false
+}
+
+fn entity_occluded_by_wall(sim: &CpuSim3D, eye: [f32; 3], target: [f32; 3]) -> bool {
+    let torso = [target[0], target[1] - 0.35, target[2]];
+    let head = [target[0], target[1] + 0.65, target[2]];
+    ray_blocked_by_solid(sim, eye, torso) && ray_blocked_by_solid(sim, eye, head)
 }
 
 fn clip_quad_near_z(poly: &[[f32; 3]], near_z: f32) -> Vec<[f32; 3]> {
@@ -355,16 +361,17 @@ struct WorldForgeApp {
 
 impl Default for WorldForgeApp {
     fn default() -> Self {
-        let initial_sector = wf_core::igi_sector::IgiSectorMap::generate_temp_igi(20261224, 192, 192);
+        let initial_sector = wf_core::igi_sector::IgiSectorMap::generate_temp_igi(20261224, 256, 256);
         let spec = build_igi_starter_spec(&initial_sector);
         let json_buf = serde_json::to_string_pretty(&spec).unwrap_or_default();
         let sim = CpuSim3D::new(spec).expect("igi sector spec valid");
+        let initial_yaw = yaw_toward_core(&sim);
         Self {
             sim,
             checkpoint: None,
             fill_history: Vec::new(),
             camera: OrbitCamera::default(),
-            fp_cam: FirstPersonCamera { yaw_rad: std::f32::consts::FRAC_PI_2, ..FirstPersonCamera::default() },
+            fp_cam: FirstPersonCamera { yaw_rad: initial_yaw, ..FirstPersonCamera::default() },
             view_mode: ViewMode::FirstPerson,
             edit_mode: false,
             edit_material: 1,
@@ -384,12 +391,16 @@ impl Default for WorldForgeApp {
 
 fn material_rgb(mat: u8) -> [u8; 3] {
     match mat {
-        0 => [48, 52, 56],    // Air / debug
-        1 => [72, 75, 78],    // Asphalt / gravel sector deck
-        2 => [118, 122, 116], // Weathered concrete walls / boost trim
-        3 => [86, 94, 78],    // Olive steel / watchtowers & hazard
-        4 => [58, 64, 70],    // Dark slate / HQ & roof caps
-        _ => [96, 100, 104],
+        0 => [48, 52, 56],     // Air
+        1 => [64, 67, 70],     // Base tarmac / apron
+        2 => [124, 126, 118],  // Weathered concrete walls
+        3 => [74, 86, 68],     // Olive drab steel / military trim
+        4 => [46, 51, 57],     // Slate roofs / radar mast / armor
+        5 => [62, 78, 56],     // Muted sector grass / turf
+        6 => [78, 58, 42],     // Timber trunks / crates
+        7 => [34, 38, 42],     // Tactical charcoal (boots/vest/visor)
+        8 => [146, 118, 52],   // Hazard / ammo / beacon accent
+        _ => [92, 96, 100],
     }
 }
 
@@ -1386,16 +1397,16 @@ impl WorldForgeApp {
     fn reset_world(&mut self) {
         let sector = self
             .igi_sector
-            .get_or_insert_with(|| wf_core::igi_sector::IgiSectorMap::generate_temp_igi(20261224, 192, 192));
+            .get_or_insert_with(|| wf_core::igi_sector::IgiSectorMap::generate_temp_igi(20261224, 256, 256));
         let spec = build_igi_starter_spec(sector);
         self.json_buf = serde_json::to_string_pretty(&spec).unwrap_or_default();
         if let Ok(fresh) = CpuSim3D::new(spec) {
             self.sim = fresh;
             self.fill_history.clear();
             self.modal_error = None;
-            self.fp_cam.yaw_rad = std::f32::consts::FRAC_PI_2;
+            self.fp_cam.yaw_rad = yaw_toward_core(&self.sim);
             self.fp_cam.pitch_rad = 0.0;
-            self.status_msg = "Reset to Temp IGI Sector (192x192).".into();
+            self.status_msg = "Reset to Temp IGI Sector (256x256).".into();
         }
     }
 
@@ -1481,116 +1492,201 @@ mod tests {
 
 #[allow(dead_code)]
 
+fn yaw_toward_core(sim: &CpuSim3D) -> f32 {
+    let bc = sim.spec.world.bounds_chunks;
+    let cs = sim.spec.world.chunk_size.max(1);
+    let mid_x = (bc[0] * cs) as f32 * 0.5;
+    let mid_z = (bc[2] * cs) as f32 * 0.5;
+    let dx = mid_x - sim.player_pos[0];
+    let dz = mid_z - sim.player_pos[2];
+    dz.atan2(dx)
+}
+
 fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSpec3D {
     let mut spec = WorldSpec3D::starter();
     spec.meta.name = format!("IGI Sector {}x{}", sector.width, sector.depth);
 
     let cs = spec.world.chunk_size.max(1);
-    let bc = spec.world.bounds_chunks;
+    let bc = [
+        spec.world.bounds_chunks[0].max(6),
+        spec.world.bounds_chunks[1].max(3),
+        spec.world.bounds_chunks[2].max(6),
+    ];
+    spec.world.bounds_chunks = bc;
     let max_x = (bc[0] * cs).max(1);
     let max_y = (bc[1] * cs).max(1);
     let max_z = (bc[2] * cs).max(1);
 
+    let mid_x = max_x / 2;
+    let mid_z = max_z / 2;
+    let half_w = (max_x / 3).max(10).min(mid_x - 2);
+    let half_d = (max_z / 3).max(10).min(mid_z - 2);
+
+    let x0 = (mid_x - half_w).max(1);
+    let x1 = (mid_x + half_w).min(max_x - 2);
+    let z0 = (mid_z - half_d).max(1);
+    let z1 = (mid_z + half_d).min(max_z - 2);
+
     spec.world.fills.clear();
+
+    // Outer grass terrain + inner tarmac compound apron
     spec.world.fills.push(FillBox3D {
         from: [0, 0, 0],
         to: [max_x - 1, 0, max_z - 1],
+        material: 5,
+    });
+    spec.world.fills.push(FillBox3D {
+        from: [x0, 0, z0],
+        to: [x1, 0, z1],
         material: 1,
     });
 
-    let sx = sector.width.max(1) as f32;
-    let sz = sector.depth.max(1) as f32;
-    for &(x, y, z) in &sector.solids {
-        if y < 0 {
-            continue;
-        }
-        let wx = (((x as f32) / sx) * (max_x as f32)).floor() as i32;
-        let wz = (((z as f32) / sz) * (max_z as f32)).floor() as i32;
-        let wy = (y + 1).min(max_y - 1);
-        if (0..max_x).contains(&wx) && (0..max_z).contains(&wz) {
-            let mat = if y >= 5 { 4 } else if y >= 3 { 3 } else { 2 };
-            spec.world.fills.push(FillBox3D {
-                from: [wx, 1, wz],
-                to: [wx, wy, wz],
-                material: mat,
-            });
-        }
-    }
+    // Main approach road from south edge into compound gate
+    let road_hw = 2;
+    spec.world.fills.push(FillBox3D {
+        from: [(mid_x - road_hw).max(0), 0, 0],
+        to: [(mid_x + road_hw).min(max_x - 1), 0, z1],
+        material: 1,
+    });
 
-    // South-gate pillars + overhead lintel
-    let mid_x = max_x / 2;
-    let mid_z = max_z / 2;
-    let gate_z = 2.min(max_z - 1);
-    for px in [mid_x - 2, mid_x + 2] {
-        if (0..max_x).contains(&px) {
-            spec.world.fills.push(FillBox3D {
-                from: [px, 1, gate_z],
-                to: [px, 4.min(max_y - 1), gate_z],
-                material: 3,
-            });
-        }
-    }
-    if max_y > 4 {
+    // Perimeter blast walls with south checkpoint opening
+    let wall_h = 4.min(max_y - 1);
+    let gate_half = 3;
+    // North wall
+    spec.world.fills.push(FillBox3D { from: [x0, 1, z1], to: [x1, wall_h, z1], material: 2 });
+    // West & East walls
+    spec.world.fills.push(FillBox3D { from: [x0, 1, z0], to: [x0, wall_h, z1], material: 2 });
+    spec.world.fills.push(FillBox3D { from: [x1, 1, z0], to: [x1, wall_h, z1], material: 2 });
+    // South wall split around gate
+    if mid_x - gate_half > x0 {
         spec.world.fills.push(FillBox3D {
-            from: [(mid_x - 2).max(0), 4, gate_z],
-            to: [(mid_x + 2).min(max_x - 1), 4, gate_z],
-            material: 4,
+            from: [x0, 1, z0],
+            to: [mid_x - gate_half - 1, wall_h, z0],
+            material: 2,
+        });
+    }
+    if mid_x + gate_half < x1 {
+        spec.world.fills.push(FillBox3D {
+            from: [mid_x + gate_half + 1, 1, z0],
+            to: [x1, wall_h, z0],
+            material: 2,
         });
     }
 
-    // Central radar tower mast + cross-arms + roof cap
-    let mast_h = (max_y - 1).min(10);
+    // Gatehouse pillars + overhead gantry
+    let gantry_h = (wall_h + 2).min(max_y - 1);
+    for gx in [mid_x - gate_half, mid_x + gate_half] {
+        spec.world.fills.push(FillBox3D { from: [gx, 1, z0], to: [gx, gantry_h, z0], material: 3 });
+    }
     spec.world.fills.push(FillBox3D {
-        from: [mid_x, 1, mid_z],
-        to: [mid_x, mast_h, mid_z],
+        from: [mid_x - gate_half, gantry_h, z0],
+        to: [mid_x + gate_half, gantry_h, z0],
         material: 4,
     });
-    if mast_h >= 7 {
+
+    // Corner guard towers
+    let tower_h = (wall_h + 3).min(max_y - 1);
+    for (tx, tz) in [(x0, z0), (x1, z0), (x0, z1), (x1, z1)] {
         spec.world.fills.push(FillBox3D {
-            from: [(mid_x - 2).max(0), mast_h - 2, mid_z],
-            to: [(mid_x + 2).min(max_x - 1), mast_h - 2, mid_z],
+            from: [(tx - 1).max(0), 1, (tz - 1).max(0)],
+            to: [(tx + 1).min(max_x - 1), tower_h, (tz + 1).min(max_z - 1)],
             material: 3,
         });
         spec.world.fills.push(FillBox3D {
-            from: [mid_x, mast_h - 1, (mid_z - 1).max(0)],
-            to: [mid_x, mast_h - 1, (mid_z + 1).min(max_z - 1)],
+            from: [(tx - 1).max(0), tower_h, (tz - 1).max(0)],
+            to: [(tx + 1).min(max_x - 1), tower_h, (tz + 1).min(max_z - 1)],
             material: 4,
         });
     }
 
-    // Flanking low compound bays (east/west warehouse silhouettes)
-    let bay_y = 3.min(max_y - 1);
-    for bx in [(mid_x - 9).max(1), (mid_x + 7).min(max_x - 3)] {
-        let z0 = (mid_z - 3).max(1);
-        let z1 = (mid_z + 2).min(max_z - 2);
+    // HQ / Radar Bunker (north-center)
+    let hq_x0 = (mid_x - 5).max(x0 + 2);
+    let hq_x1 = (mid_x + 5).min(x1 - 2);
+    let hq_z0 = (z1 - 7).max(z0 + 4);
+    let hq_z1 = (z1 - 2).min(z1 - 1);
+    let hq_h = 5.min(max_y - 1);
+    spec.world.fills.push(FillBox3D { from: [hq_x0, 1, hq_z0], to: [hq_x1, hq_h, hq_z1], material: 3 });
+    spec.world.fills.push(FillBox3D {
+        from: [(hq_x0 - 1).max(0), hq_h, (hq_z0 - 1).max(0)],
+        to: [(hq_x1 + 1).min(max_x - 1), hq_h, (hq_z1 + 1).min(max_z - 1)],
+        material: 4,
+    });
+
+    // Radar tower & cross-arms on HQ roof
+    let mast_top = (hq_h + 6).min(max_y - 1);
+    spec.world.fills.push(FillBox3D { from: [mid_x, 1, mid_z + 2], to: [mid_x, mast_top, mid_z + 2], material: 4 });
+    if mast_top >= hq_h + 4 {
         spec.world.fills.push(FillBox3D {
-            from: [bx, 1, z0],
-            to: [(bx + 1).min(max_x - 2), bay_y, z1],
-            material: 2,
+            from: [(mid_x - 3).max(0), mast_top - 1, mid_z + 2],
+            to: [(mid_x + 3).min(max_x - 1), mast_top - 1, mid_z + 2],
+            material: 3,
         });
-        if bay_y + 1 < max_y {
+    }
+
+    // Flanking warehouses (West & East)
+    let wh_h = 4.min(max_y - 1);
+    for (wx0, wx1) in [
+        ((x0 + 2).min(mid_x - 6), (x0 + 7).min(mid_x - 4)),
+        ((x1 - 7).max(mid_x + 4), (x1 - 2).max(mid_x + 6)),
+    ] {
+        let wz0 = (mid_z - 4).max(z0 + 2);
+        let wz1 = (mid_z + 3).min(z1 - 2);
+        spec.world.fills.push(FillBox3D { from: [wx0, 1, wz0], to: [wx1, wh_h, wz1], material: 2 });
+        spec.world.fills.push(FillBox3D {
+            from: [wx0, wh_h, wz0],
+            to: [wx1, wh_h, wz1],
+            material: 4,
+        });
+    }
+
+    // Cover crates along courtyard lanes
+    for (cx, cz) in [(mid_x - 4, z0 + 5), (mid_x + 4, z0 + 5), (mid_x - 3, mid_z - 1)] {
+        spec.world.fills.push(FillBox3D { from: [cx, 1, cz], to: [cx + 1, 2.min(max_y - 1), cz + 1], material: 6 });
+    }
+
+    // Grounded outer-perimeter trees (kept outside walls & road)
+    let trees = [
+        (2, 4), (2, mid_z), (2, max_z - 5),
+        (max_x - 4, 5), (max_x - 4, mid_z + 3), (max_x - 4, max_z - 4),
+        (x0 - 2, z0 + 2), (x1 + 2, z0 + 2), (x0 - 2, z1 - 2), (x1 + 2, z1 - 2),
+    ];
+    for (tx, tz) in trees {
+        if !(1..max_x - 2).contains(&tx) || !(1..max_z - 2).contains(&tz) {
+            continue;
+        }
+        if (mid_x - 3..=mid_x + 3).contains(&tx) && tz <= z0 + 1 {
+            continue;
+        }
+        let trunk_h = 4.min(max_y - 1);
+        spec.world.fills.push(FillBox3D { from: [tx, 1, tz], to: [tx, trunk_h, tz], material: 6 });
+        if trunk_h + 1 < max_y {
             spec.world.fills.push(FillBox3D {
-                from: [(bx - 1).max(0), bay_y + 1, (z0 - 1).max(0)],
-                to: [(bx + 2).min(max_x - 1), bay_y + 1, (z1 + 1).min(max_z - 1)],
+                from: [(tx - 1).max(0), trunk_h, (tz - 1).max(0)],
+                to: [(tx + 1).min(max_x - 1), trunk_h, (tz + 1).min(max_z - 1)],
+                material: 5,
+            });
+            spec.world.fills.push(FillBox3D {
+                from: [tx, (trunk_h + 1).min(max_y - 1), tz],
+                to: [tx, (trunk_h + 1).min(max_y - 1), tz],
                 material: 4,
             });
         }
     }
 
-    let spawn = igi_south_gate_spawn(sector);
-    let sp_x = (((spawn[0]) / sx) * (max_x as f32)).clamp(1.0, (max_x - 2) as f32);
-    let sp_z = (((spawn[2].max(1.0)) / sz) * (max_z as f32)).clamp(1.0, (max_z - 2) as f32);
+    // Spawn player right inside the south gate facing straight into the compound
+    let spawn_pos = [mid_x as f32, 1.0, (z0 + 2).min(z1 - 2) as f32];
     if let Some(first_spawn) = spec.world.spawns.first_mut() {
-        first_spawn.pos = [sp_x, 1.0, sp_z];
+        first_spawn.pos = spawn_pos;
     } else {
         spec.world.spawns.push(wf_core::Spawn3D {
-            pos: [sp_x, 1.0, sp_z],
+            pos: spawn_pos,
             team: "alpha".into(),
         });
     }
     spec
 }
 
+#[allow(dead_code)]
 fn igi_south_gate_spawn(sector: &wf_core::igi_sector::IgiSectorMap) -> [f32; 3] {
     let mid_x = (sector.width as f32) * 0.5;
     [mid_x, 1.75, -3.5]

@@ -282,8 +282,8 @@ mod tests {
 
     #[test]
     fn temp_igi_sector_is_deterministic_and_has_zones() {
-        let a = IgiSectorMap::generate_temp_igi(20261224, 192, 192);
-        let b = IgiSectorMap::generate_temp_igi(20261224, 192, 192);
+        let a = IgiSectorMap::generate_temp_igi(20261224, 256, 256);
+        let b = IgiSectorMap::generate_temp_igi(20261224, 256, 256);
         assert_eq!(a.zones.len(), 4);
         assert_eq!(a.pickups.len(), 4);
         assert_eq!(a.solids, b.solids);
