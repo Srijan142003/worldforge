@@ -200,6 +200,27 @@ struct RigQuad {
     depth_key: f32,
 }
 
+fn entity_occluded_by_wall(sim: &CpuSim3D, eye: [f32; 3], target: [f32; 3]) -> bool {
+    let dx = target[0] - eye[0];
+    let dy = target[1] - eye[1];
+    let dz = target[2] - eye[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist <= 0.6 {
+        return false;
+    }
+    let steps = ((dist * 4.0).ceil() as i32).clamp(1, 256);
+    for i in 1..steps {
+        let t = (i as f32) / (steps as f32);
+        let x = (eye[0] + dx * t).floor() as i32;
+        let y = (eye[1] + dy * t).floor() as i32;
+        let z = (eye[2] + dz * t).floor() as i32;
+        if sim.material_at(x, y, z) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn clip_quad_near_z(poly: &[[f32; 3]], near_z: f32) -> Vec<[f32; 3]> {
     if poly.len() < 3 {
         return Vec::new();
@@ -214,14 +235,16 @@ fn clip_quad_near_z(poly: &[[f32; 3]], near_z: f32) -> Vec<[f32; 3]> {
         if a_in && b_in {
             out.push(b);
         } else if a_in && !b_in {
-            let t = (near_z - a[2]) / (b[2] - a[2]).min(-1e-6);
+            let denom = (b[2] - a[2]).min(-1e-6);
+            let t = ((near_z - a[2]) / denom).clamp(0.0, 1.0);
             out.push([
                 a[0] + (b[0] - a[0]) * t,
                 a[1] + (b[1] - a[1]) * t,
                 near_z,
             ]);
         } else if !a_in && b_in {
-            let t = (near_z - a[2]) / (b[2] - a[2]).max(1e-6);
+            let denom = (b[2] - a[2]).max(1e-6);
+            let t = ((near_z - a[2]) / denom).clamp(0.0, 1.0);
             out.push([
                 a[0] + (b[0] - a[0]) * t,
                 a[1] + (b[1] - a[1]) * t,
@@ -699,7 +722,7 @@ impl eframe::App for WorldForgeApp {
                         rect.max,
                     );
                     painter.rect_filled(sky_rect, 0.0, egui::Color32::from_rgb(54, 62, 70));
-                    painter.rect_filled(gnd_rect, 0.0, egui::Color32::from_rgb(16, 20, 30));
+                    painter.rect_filled(gnd_rect, 0.0, egui::Color32::from_rgb(54, 62, 70));
 
                     let eye = [
                         frame.player_pos[0],
@@ -829,7 +852,7 @@ impl eframe::App for WorldForgeApp {
                     }
 
                     // Sort faces far-to-near (painter's algorithm)
-                    draw_list.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    draw_list.sort_by(|a, b| ((b.0 * 1000.0).round() as i64).cmp(&((a.0 * 1000.0).round() as i64)).then_with(|| b.0.total_cmp(&a.0)));
                     for (_, shape) in draw_list {
                         painter.add(shape);
                     }
@@ -845,7 +868,7 @@ impl eframe::App for WorldForgeApp {
                             ent_draws.push((c[2], ent.clone()));
                         }
                     }
-                    ent_draws.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    ent_draws.sort_by(|a, b| ((b.0 * 1000.0).round() as i64).cmp(&((a.0 * 1000.0).round() as i64)).then_with(|| b.0.total_cmp(&a.0)));
 
                     for (dist, ent) in ent_draws {
 if ent.kind == "npc" {
@@ -861,7 +884,10 @@ if ent.kind == "npc" {
                                 c[2] + lx * sy + lz * cy,
                             ]
                         };
-                        let base = [ent.pos[0], y_bob, ent.pos[2]];
+                        if entity_occluded_by_wall(&self.sim, eye, [ent.pos[0], ent.pos[1] + 1.0, ent.pos[2]]) {
+                                continue;
+                            }
+                            let base = [ent.pos[0], y_bob, ent.pos[2]];
                         let parts: [([f32; 3], [f32; 3], [u8; 3]); 6] = [
                             (rot(base, 0.0, 1.66, 0.0), [0.52, 0.52, 0.52], [233, 213, 255]),
                             (rot(base, 0.0, 1.06, 0.0), [0.54, 0.72, 0.30], [168, 85, 247]),
@@ -878,7 +904,7 @@ if ent.kind == "npc" {
                                 (cam_c[2] > 0.45).then_some((cam_c[2], center, size, rgb))
                             })
                             .collect();
-                        ordered_boxes.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        ordered_boxes.sort_by(|a, b| ((b.0 * 1000.0).round() as i64).cmp(&((a.0 * 1000.0).round() as i64)).then_with(|| b.0.total_cmp(&a.0)));
 
                         let stroke = egui::Stroke::new(0.6_f32, egui::Color32::from_black_alpha(70));
                         for (_, center, size, rgb) in ordered_boxes {
