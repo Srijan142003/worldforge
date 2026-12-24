@@ -596,7 +596,17 @@ impl CpuSim3D {
             .first()
             .map(|s| s.pos)
             .unwrap_or([2.0, 2.0, 2.0]);
-        self.player_pos = spawn;
+        let sx = spawn[0].floor() as i32;
+        let sz = spawn[2].floor() as i32;
+        let mut highest_solid: Option<i32> = None;
+        for y in 0..=12 {
+            if self.material_at(sx, y, sz) != 0 {
+                highest_solid = Some(y);
+            }
+        }
+        let deck_y = highest_solid.map(|y| (y + 1) as f32).unwrap_or(1.0);
+        let safe_y = spawn[1].max(deck_y).max(1.0);
+        self.player_pos = [spawn[0], safe_y, spawn[2]];
         self.player_vel_xz = [0.0, 0.0];
         self.player_vel_y = 0.0;
         self.grounded = false;
@@ -1021,9 +1031,32 @@ impl CpuSim3D {
             _ => {}
         }
 
+        if self.player_pos[1] < 0.5 && self.material_at(px, 1, pz) != 0 {
+            self.player_pos[1] = 2.0;
+            self.player_vel_y = 0.0;
+            self.grounded = true;
+        }
         if self.player_pos[1] < -4.0 {
             self.last_event = TileEvent3D::HazardRespawn;
             self.respawn_player();
+        }
+
+        // Final anti-under-deck clamp: lift sub-deck Y above any solid stack or floor datum
+        let cx = self.player_pos[0].floor() as i32;
+        let cz = self.player_pos[2].floor() as i32;
+        if self.player_pos[1] < 0.75 {
+            let mut roof_y: Option<i32> = None;
+            for y in 0..=12 {
+                if self.material_at(cx, y, cz) != 0 {
+                    roof_y = Some(y);
+                }
+            }
+            let target_y = roof_y.map(|ry| (ry + 1) as f32).unwrap_or(1.0);
+            if self.player_pos[1] < target_y {
+                self.player_pos[1] = target_y;
+                self.player_vel_y = 0.0;
+                self.grounded = true;
+            }
         }
 
         let tick_act = eval_rule_hooks(

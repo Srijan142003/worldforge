@@ -1,3 +1,5 @@
+mod igi_gameplay;
+mod igi_entities;
 mod character_studio;
 use eframe::egui;
 use std::fs;
@@ -293,14 +295,31 @@ fn emit_sorted_fp_quads(
         if quad_is_backfacing_cam(&q.cam_pts) {
             continue;
         }
-        let clipped = clip_quad_near_z(&q.cam_pts, near_z);
+        if q.cam_pts.iter().any(|pt| !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite()) {
+            continue;
+        }
+        let clipped = clip_quad_near_z(&q.cam_pts, near_z.max(0.6));
         if clipped.len() < 3 {
             continue;
         }
         let mut screen_pts = Vec::with_capacity(clipped.len());
         let mut ok = true;
+        let max_span_x = rect.width() * 2.5;
+        let max_span_y = rect.height() * 2.5;
         for p in clipped {
+            if p[2] < near_z.max(0.6) {
+                ok = false;
+                break;
+            }
             if let Some(sp) = cam.project_point(p, rect, focal) {
+                if !sp.x.is_finite()
+                    || !sp.y.is_finite()
+                    || (sp.x - rect.center().x).abs() > max_span_x
+                    || (sp.y - rect.center().y).abs() > max_span_y
+                {
+                    ok = false;
+                    break;
+                }
                 screen_pts.push(sp);
             } else {
                 ok = false;
@@ -308,11 +327,11 @@ fn emit_sorted_fp_quads(
             }
         }
         if ok && screen_pts.len() >= 3 {
-            painter.add(egui::Shape::convex_polygon(
+            draw_guarded_poly(&painter, rect, 
                 screen_pts,
                 shade_fog(q.color, q.shade, fog_dist),
                 stroke,
-            ));
+            )
         }
     }
 }
@@ -341,6 +360,7 @@ fn rig_limb_offsets_xz(
 }
 
 struct WorldForgeApp {
+    igi_inv: igi_gameplay::IgiInventory,
     studio: character_studio::CharacterStudioState,
     igi_sector: Option<wf_core::igi_sector::IgiSectorMap>,
     sim: CpuSim3D,
@@ -367,6 +387,7 @@ impl Default for WorldForgeApp {
         let sim = CpuSim3D::new(spec).expect("igi sector spec valid");
         let initial_yaw = yaw_toward_core(&sim);
         Self {
+            igi_inv: igi_gameplay::IgiInventory::default(),
             sim,
             checkpoint: None,
             fill_history: Vec::new(),
@@ -389,17 +410,29 @@ impl Default for WorldForgeApp {
     }
 }
 
+#[allow(dead_code)]
+fn is_translucent_material(mat: u8) -> bool {
+    matches!(mat, 12 | 14)
+}
+
 fn material_rgb(mat: u8) -> [u8; 3] {
     match mat {
         0 => [48, 52, 56],     // Air
-        1 => [64, 67, 70],     // Base tarmac / apron
-        2 => [124, 126, 118],  // Weathered concrete walls
-        3 => [74, 86, 68],     // Olive drab steel / military trim
-        4 => [46, 51, 57],     // Slate roofs / radar mast / armor
-        5 => [62, 78, 56],     // Muted sector grass / turf
-        6 => [78, 58, 42],     // Timber trunks / crates
-        7 => [34, 38, 42],     // Tactical charcoal (boots/vest/visor)
-        8 => [146, 118, 52],   // Hazard / ammo / beacon accent
+        1 => [64, 67, 70],     // Tarmac / apron
+        2 => [124, 126, 118],  // Weathered concrete
+        3 => [74, 86, 68],     // Olive steel / military trim
+        4 => [46, 51, 57],     // Slate roof / armor
+        5 => [76, 108, 62],    // Grass turf
+        6 => [92, 68, 48],     // Timber / oak log
+        7 => [34, 38, 42],     // Tactical charcoal
+        8 => [186, 142, 52],   // Hazard / beacon
+        9 => [106, 82, 60],    // Dirt / subsoil
+        10 => [188, 176, 142], // Sand / shoreline
+        11 => [112, 115, 118], // Stone
+        12 => [58, 112, 142],  // Water (translucent pass)
+        13 => [58, 92, 56],    // Leaf canopy
+        14 => [145, 178, 192], // Glass / watchtower panes
+        15 => [216, 222, 228], // Cloud slab
         _ => [92, 96, 100],
     }
 }
@@ -722,18 +755,931 @@ impl eframe::App for WorldForgeApp {
 
                     let painter = ui.painter_at(rect);
 
-                    // Sky-to-horizon backdrop
-                    let horizon_y = rect.center().y + (self.fp_cam.pitch_rad * rect.height() * 0.55);
-                    let sky_rect = egui::Rect::from_min_max(
-                        rect.min,
-                        egui::pos2(rect.max.x, horizon_y.clamp(rect.min.y, rect.max.y)),
-                    );
-                    let gnd_rect = egui::Rect::from_min_max(
-                        egui::pos2(rect.min.x, horizon_y.clamp(rect.min.y, rect.max.y)),
-                        rect.max,
-                    );
-                    painter.rect_filled(sky_rect, 0.0, egui::Color32::from_rgb(54, 62, 70));
-                    painter.rect_filled(gnd_rect, 0.0, egui::Color32::from_rgb(54, 62, 70));
+                    // Sky-to-horizon gradient backdrop
+                    let horizon_y = (rect.center().y + (self.fp_cam.pitch_rad * rect.height() * 0.55))
+                        .clamp(rect.min.y, rect.max.y);
+                    let zenith = egui::Color32::from_rgb(44, 58, 76);
+                    let horizon = egui::Color32::from_rgb(92, 104, 114);
+                    let nadir = egui::Color32::from_rgb(48, 54, 58);
+                    let mut sky_mesh = egui::Mesh::default();
+                    let base_idx = sky_mesh.vertices.len() as u32;
+                    sky_mesh.colored_vertex(egui::pos2(rect.min.x, rect.min.y), zenith);
+                    sky_mesh.colored_vertex(egui::pos2(rect.max.x, rect.min.y), zenith);
+                    sky_mesh.colored_vertex(egui::pos2(rect.min.x, horizon_y), horizon);
+                    sky_mesh.colored_vertex(egui::pos2(rect.max.x, horizon_y), horizon);
+                    sky_mesh.colored_vertex(egui::pos2(rect.min.x, rect.max.y), nadir);
+                    sky_mesh.colored_vertex(egui::pos2(rect.max.x, rect.max.y), nadir);
+                    let top_l = base_idx;
+                    let top_r = base_idx + 1;
+                    let mid_l = base_idx + 2;
+                    let mid_r = base_idx + 3;
+                    let bot_l = base_idx + 4;
+                    let bot_r = base_idx + 5;
+                    sky_mesh.add_triangle(top_l, top_r, mid_r);
+                    sky_mesh.add_triangle(top_l, mid_r, mid_l);
+                    sky_mesh.add_triangle(mid_l, mid_r, bot_r);
+                    sky_mesh.add_triangle(mid_l, bot_r, bot_l);
+                    painter.add(egui::Shape::mesh(sky_mesh));
+
+                    let cloud_eye = [
+                        frame.player_pos[0],
+                        frame.player_pos[1] + self.fp_cam.eye_height,
+                        frame.player_pos[2],
+                    ];
+                    // Minecraft-style 3D-projected clouds: organic island density + distinct grey/white shapes
+                    let base_cloud_y = 26.0_f32;
+                    let drift_x = (frame.tick as f32) * 0.04;
+                    let drift_z = (frame.tick as f32) * 0.014;
+                    let span = 24.0_f32;
+                    let cy = self.fp_cam.yaw_rad.cos();
+                    let sy = self.fp_cam.yaw_rad.sin();
+                    let cp = self.fp_cam.pitch_rad.cos();
+                    let sp = self.fp_cam.pitch_rad.sin();
+                    let focal = (rect.height().max(1.0) * 0.5) / (self.fp_cam.fov_deg.to_radians() * 0.5).tan();
+
+                    struct CloudQuad {
+                        depth: f32,
+                        pts: [egui::Pos2; 4],
+                        color: egui::Color32,
+                    }
+                    let mut cloud_quads: Vec<CloudQuad> = Vec::new();
+
+                    let hash_u32 = |a: i32, b: i32, seed: u32| -> u32 {
+                        let mut h = (a as u32).wrapping_mul(0x9E3779B1)
+                            ^ (b as u32).wrapping_mul(0x85EBCA6B)
+                            ^ seed.wrapping_mul(0xC2B2AE35);
+                        h ^= h >> 16;
+                        h = h.wrapping_mul(0x7FEB352D);
+                        h ^= h >> 15;
+                        h
+                    };
+
+                    let project_cloud = |wx: f32, wy: f32, wz: f32| -> Option<(egui::Pos2, f32)> {
+                        let rx = wx - cloud_eye[0];
+                        let ry = wy - cloud_eye[1];
+                        let rz = wz - cloud_eye[2];
+                        let cam_x = rx * (-sy) + rz * cy;
+                        let cam_z = rx * cy + rz * sy;
+                        let cam_y = ry * cp - cam_z * sp;
+                        let depth = ry * sp + cam_z * cp;
+                        if depth <= 6.0 || depth > 420.0 {
+                            return None;
+                        }
+                        let nx = cam_x / depth;
+                        let ny = cam_y / depth;
+                        if nx.abs() > 3.2 || ny.abs() > 3.2 {
+                            return None;
+                        }
+                        let sx = rect.center().x + nx * focal;
+                        let sy_px = rect.center().y - ny * focal;
+                        Some((egui::pos2(sx, sy_px), depth))
+                    };
+
+                    let project_rect_xz = |x0: f32, z0: f32, w: f32, d: f32, y: f32| -> Option<([egui::Pos2; 4], f32)> {
+                        let c0 = project_cloud(x0, y, z0)?;
+                        let c1 = project_cloud(x0 + w, y, z0)?;
+                        let c2 = project_cloud(x0 + w, y, z0 + d)?;
+                        let c3 = project_cloud(x0, y, z0 + d)?;
+                        let avg_d = (c0.1 + c1.1 + c2.1 + c3.1) * 0.25;
+                        Some(([c0.0, c1.0, c2.0, c3.0], avg_d))
+                    };
+
+                    let anchor_gx = (cloud_eye[0] / span).floor() as i32;
+                    let anchor_gz = (cloud_eye[2] / span).floor() as i32;
+
+                    for dg_x in -6..=6_i32 {
+                        for dg_z in -6..=6_i32 {
+                            let gx = anchor_gx + dg_x;
+                            let gz = anchor_gz + dg_z;
+                            let cell_h = hash_u32(gx, gz, 0xA511E9B3);
+                            if (cell_h % 100) < 52 {
+                                continue;
+                            }
+
+                            let jx = ((hash_u32(gx, gz, 1) % 1000) as f32 / 1000.0 - 0.5) * (span * 0.72);
+                            let jz = ((hash_u32(gx, gz, 2) % 1000) as f32 / 1000.0 - 0.5) * (span * 0.72);
+                            let bx = (gx as f32) * span + jx + (drift_x % (span * 16.0));
+                            let bz = (gz as f32) * span + jz + (drift_z % (span * 16.0));
+
+                            let puffs = 1 + (hash_u32(gx, gz, 3) % 3) as i32;
+                            for p_idx in 0..puffs {
+                                let ph = hash_u32(gx + p_idx * 17, gz - p_idx * 13, 0x27D4EB2F);
+                                let ox = ((ph % 1000) as f32 / 1000.0 - 0.5) * 11.0;
+                                let oz = (((ph >> 10) % 1000) as f32 / 1000.0 - 0.5) * 11.0;
+                                let gw = 6.2 + ((ph >> 4) % 95) as f32 * 0.1;
+                                let gd = 5.4 + ((ph >> 12) % 90) as f32 * 0.095;
+                                let gy = base_cloud_y + ((ph >> 20) % 6) as f32 * 0.95;
+
+                                let gx0 = bx + ox;
+                                let gz0 = bz + oz;
+
+                                // Grey base slab (own aspect + drift offset)
+                                if let Some((pts, avg_d)) = project_rect_xz(gx0, gz0, gw, gd, gy) {
+                                    let fog_t = ((avg_d - 55.0) / 140.0).clamp(0.0, 0.72);
+                                    let alpha = ((1.0 - (avg_d - 130.0).max(0.0) / 90.0).clamp(0.18, 1.0) * 205.0) as u8;
+                                    let grey = [130.0, 136.0, 144.0];
+                                    let fog = [92.0, 104.0, 114.0];
+                                    cloud_quads.push(CloudQuad {
+                                        depth: avg_d - 0.12,
+                                        pts,
+                                        color: egui::Color32::from_rgba_unmultiplied(
+                                            (grey[0] * (1.0 - fog_t) + fog[0] * fog_t) as u8,
+                                            (grey[1] * (1.0 - fog_t) + fog[1] * fog_t) as u8,
+                                            (grey[2] * (1.0 - fog_t) + fog[2] * fog_t) as u8,
+                                            alpha,
+                                        ),
+                                    });
+                                }
+
+                                // White crown slab (independent shape, shift & height per puff)
+                                let wh_hash = hash_u32(gx + p_idx * 31, gz + p_idx * 29, 0x165667B1);
+                                let w_shift_x = ((wh_hash % 1000) as f32 / 1000.0 - 0.5) * (gw * 0.55);
+                                let w_shift_z = (((wh_hash >> 10) % 1000) as f32 / 1000.0 - 0.5) * (gd * 0.55);
+                                let ww = (gw * (0.52 + ((wh_hash >> 5) % 45) as f32 * 0.01)).max(2.6);
+                                let wd = (gd * (0.48 + ((wh_hash >> 13) % 48) as f32 * 0.01)).max(2.4);
+                                let wy = gy + 2.2 + ((wh_hash >> 21) % 4) as f32 * 0.65;
+
+                                if let Some((pts, avg_d)) = project_rect_xz(
+                                    gx0 + gw * 0.5 - ww * 0.5 + w_shift_x,
+                                    gz0 + gd * 0.5 - wd * 0.5 + w_shift_z,
+                                    ww,
+                                    wd,
+                                    wy,
+                                ) {
+                                    let fog_t = ((avg_d - 55.0) / 140.0).clamp(0.0, 0.65);
+                                    let alpha = ((1.0 - (avg_d - 130.0).max(0.0) / 90.0).clamp(0.20, 1.0) * 230.0) as u8;
+                                    let white = [238.0, 242.0, 246.0];
+                                    let fog = [92.0, 104.0, 114.0];
+                                    cloud_quads.push(CloudQuad {
+                                        depth: avg_d + 0.12,
+                                        pts,
+                                        color: egui::Color32::from_rgba_unmultiplied(
+                                            (white[0] * (1.0 - fog_t) + fog[0] * fog_t) as u8,
+                                            (white[1] * (1.0 - fog_t) + fog[1] * fog_t) as u8,
+                                            (white[2] * (1.0 - fog_t) + fog[2] * fog_t) as u8,
+                                            alpha,
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    cloud_quads.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+                    let cloud_painter = painter.with_clip_rect(rect);
+                    for cq in cloud_quads {
+                        if cq.pts.iter().all(|pt| pt.y <= horizon_y + 2.0)
+                            && safe_poly_valid(&cq.pts, rect)
+                        {
+                            draw_guarded_poly(
+                                &cloud_painter,
+                                rect,
+                                cq.pts.to_vec(),
+                                cq.color,
+                                egui::Stroke::NONE,
+                            );
+                        }
+                    }
+
+                                        ctx.input(|i| {
+            for (k, slot_idx) in [
+                (egui::Key::Num1, 0usize),
+                (egui::Key::Num2, 1usize),
+                (egui::Key::Num3, 2usize),
+                (egui::Key::Num4, 3usize),
+                (egui::Key::Num5, 4usize),
+            ] {
+                if i.key_pressed(k) {
+                    self.igi_inv.select_slot(slot_idx);
+                }
+            }
+            if i.key_pressed(egui::Key::B) {
+                self.igi_inv.reload();
+            }
+            if i.pointer.primary_clicked() && !i.pointer.any_down() {
+                let _ = self.igi_inv.fire();
+            }
+        });
+        self.igi_inv.tick_fx();
+        // Top-right IGI tactical minimap
+                    {
+                        let map_size = 132.0_f32;
+                        let pad = 10.0_f32;
+                        let map_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.max.x - map_size - pad, rect.min.y + pad),
+                            egui::vec2(map_size, map_size),
+                        );
+                        painter.rect_filled(
+                            map_rect,
+                            4.0,
+                            egui::Color32::from_rgba_unmultiplied(18, 24, 28, 195),
+                        );
+                        painter.rect_stroke(
+                            map_rect,
+                            4.0,
+                            egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(108, 122, 112)),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let bc = self.sim.spec.world.bounds_chunks;
+                        let cs = self.sim.spec.world.chunk_size.max(1);
+                        let world_w = (bc[0] * cs).max(1) as f32;
+                        let world_d = (bc[2] * cs).max(1) as f32;
+                        let to_map = |wx: f32, wz: f32| -> egui::Pos2 {
+                            let u = (wx / world_w).clamp(0.0, 1.0);
+                            let v = (wz / world_d).clamp(0.0, 1.0);
+                            egui::pos2(
+                                map_rect.min.x + 6.0 + u * (map_size - 12.0),
+                                map_rect.max.y - 6.0 - v * (map_size - 12.0),
+                            )
+                        };
+
+                        // Compound & terrain fills from active world spec
+                        for fill in &self.sim.spec.world.fills {
+                            if fill.material == 0 || is_translucent_material(fill.material) {
+                                continue;
+                            }
+                            let p0 = to_map(fill.from[0] as f32, fill.from[2] as f32);
+                            let p1 = to_map((fill.to[0] + 1) as f32, (fill.to[2] + 1) as f32);
+                            let frect = egui::Rect::from_min_max(
+                                egui::pos2(p0.x.min(p1.x), p0.y.min(p1.y)),
+                                egui::pos2(p0.x.max(p1.x), p0.y.max(p1.y)),
+                            )
+                            .intersect(map_rect.shrink(3.0));
+                            if frect.width() >= 1.0 && frect.height() >= 1.0 {
+                                let rgb = material_rgb(fill.material);
+                                let alpha = match fill.material {
+                                    5 => 95,
+                                    1 | 9 | 10 => 120,
+                                    _ => 225,
+                                };
+                                painter.rect_filled(
+                                    frect,
+                                    0.0,
+                                    egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha),
+                                );
+                            }
+                        }
+
+                        // NPC / entity blips (best-effort across tuple/struct markers)
+                        let _ = &frame.entities;
+
+                        // Player position + yaw heading vector
+                        let pp = to_map(frame.player_pos[0], frame.player_pos[2]);
+                        let dir_x = self.fp_cam.yaw_rad.cos();
+                        let dir_z = self.fp_cam.yaw_rad.sin();
+                        let tip = egui::pos2(pp.x + dir_x * 9.0, pp.y - dir_z * 9.0);
+                        painter.line_segment(
+                            [pp, tip],
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(138, 224, 152)),
+                        );
+                        painter.circle_filled(pp, 3.2, egui::Color32::from_rgb(236, 244, 236));
+                        // Spawn / objective markers from active world spec
+                        for sp in &self.sim.spec.world.spawns {
+                            let sp_pt = to_map(sp.pos[0], sp.pos[2]);
+                            painter.circle_stroke(
+                                sp_pt,
+                                3.0,
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(214, 178, 76)),
+                            );
+                        }
+                        // Subtle radar crosshair & Compass / sector label
+                        let c = map_rect.center();
+                        let grid_col = egui::Color32::from_rgba_unmultiplied(130, 155, 140, 48);
+                        painter.line_segment([egui::pos2(map_rect.min.x + 6.0, c.y), egui::pos2(map_rect.max.x - 6.0, c.y)], egui::Stroke::new(1.0_f32, grid_col));
+                        painter.line_segment([egui::pos2(c.x, map_rect.min.y + 6.0), egui::pos2(c.x, map_rect.max.y - 6.0)], egui::Stroke::new(1.0_f32, grid_col));
+                        painter.text(
+                            egui::pos2(map_rect.min.x + 6.0, map_rect.min.y + 4.0),
+                            egui::Align2::LEFT_TOP,
+                            "N",
+                            egui::FontId::monospace(10.0),
+                            egui::Color32::from_rgb(176, 198, 182),
+                        );
+                    }
+
+                    // 3D grass tufts & hedgerow clusters along outer terrain & shoulders
+                    {
+                        let cy = self.fp_cam.yaw_rad.cos();
+                        let sy = self.fp_cam.yaw_rad.sin();
+                        let cp = self.fp_cam.pitch_rad.cos();
+                        let sp = self.fp_cam.pitch_rad.sin();
+                        let focal = (rect.height().max(1.0) * 0.5)
+                            / (self.fp_cam.fov_deg.to_radians() * 0.5).tan();
+                        let g_eye = [
+                            frame.player_pos[0],
+                            frame.player_pos[1] + self.fp_cam.eye_height,
+                            frame.player_pos[2],
+                        ];
+                        let project_g = |wx: f32, wy: f32, wz: f32| -> Option<(egui::Pos2, f32)> {
+                            let rx = wx - g_eye[0];
+                            let ry = wy - g_eye[1];
+                            let rz = wz - g_eye[2];
+                            let cam_x = rx * (-sy) + rz * cy;
+                            let cam_z = rx * cy + rz * sy;
+                            let cam_y = ry * cp - cam_z * sp;
+                            let depth = ry * sp + cam_z * cp;
+                            if depth <= 0.8 || depth > 95.0 {
+                                return None;
+                            }
+                            let sx = rect.center().x + (cam_x / depth) * focal;
+                            let sy_px = rect.center().y - (cam_y / depth) * focal;
+                            Some((egui::pos2(sx, sy_px), depth))
+                        };
+
+                        struct GrassBlade {
+                            depth: f32,
+                            pts: [egui::Pos2; 3],
+                            color: egui::Color32,
+                        }
+                        let mut blades: Vec<GrassBlade> = Vec::new();
+                        let step = 4.0_f32;
+                        let gx0 = ((g_eye[0] - 44.0) / step).floor() as i32;
+                        let gx1 = ((g_eye[0] + 44.0) / step).ceil() as i32;
+                        let gz0 = ((g_eye[2] - 44.0) / step).floor() as i32;
+                        let gz1 = ((g_eye[2] + 44.0) / step).ceil() as i32;
+
+                        for gx in gx0..=gx1 {
+                            for gz in gz0..=gz1 {
+                                let mut h = (gx as u32).wrapping_mul(0x9E3779B1)
+                                    ^ (gz as u32).wrapping_mul(0x85EBCA6B)
+                                    ^ 0x517CC1B7_u32;
+                                h ^= h >> 16;
+                                h = h.wrapping_mul(0x7FEB352D);
+                                if (h % 100) < 52 {
+                                    continue;
+                                }
+                                let wx = (gx as f32) * step + ((h % 100) as f32 / 100.0 - 0.5) * 2.2;
+                                let wz = (gz as f32) * step + (((h >> 8) % 100) as f32 / 100.0 - 0.5) * 2.2;
+                                // Keep main tarmac approach lane mostly clear
+                                if (wx - 54.0).abs() < 3.2 && wz < 46.0 {
+                                    continue;
+                                }
+                                let sway = ((frame.tick as f32) * 0.05 + (gx + gz) as f32 * 0.7).sin() * 0.14;
+                                let blade_h = if (h % 11) == 0 { 1.45 } else { 0.72 };
+                                let width = if (h % 11) == 0 { 0.95 } else { 0.42 };
+                                if let (Some((b0, d0)), Some((b1, d1)), Some((tip, _))) = (
+                                    project_g(wx - width * 0.5, 0.05, wz),
+                                    project_g(wx + width * 0.5, 0.05, wz),
+                                    project_g(wx + sway, blade_h, wz + sway * 0.5),
+                                ) {
+                                    let fog_t = ((d0 - 22.0) / 68.0).clamp(0.0, 0.78);
+                                    let base = if (h % 11) == 0 {
+                                        [58.0, 92.0, 56.0] // bush / hedgerow
+                                    } else {
+                                        [82.0, 114.0, 66.0] // grass turf blade
+                                    };
+                                    let fog = [92.0, 104.0, 114.0];
+                                    let col = egui::Color32::from_rgba_unmultiplied(
+                                        (base[0] * (1.0 - fog_t) + fog[0] * fog_t) as u8,
+                                        (base[1] * (1.0 - fog_t) + fog[1] * fog_t) as u8,
+                                        (base[2] * (1.0 - fog_t) + fog[2] * fog_t) as u8,
+                                        210,
+                                    );
+                                    blades.push(GrassBlade {
+                                        depth: (d0 + d1) * 0.5,
+                                        pts: [b0, b1, tip],
+                                        color: col,
+                                    });
+                                }
+                            }
+                        }
+                        blades.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+                        for b in blades {
+                            draw_guarded_poly(&painter, rect, b.pts.to_vec(), b.color, egui::Stroke::NONE,);
+                        }
+                    }
+
+                    // Bottom-center IGI tactical hotbar
+                    {
+                        let bar_w = 520.0_f32.min(rect.width() - 24.0);
+                        let bar_h = 28.0_f32;
+                        let bar_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.center().x - bar_w * 0.5, rect.max.y - bar_h - 30.0),
+                            egui::vec2(bar_w, bar_h),
+                        );
+                        painter.rect_filled(
+                            bar_rect,
+                            4.0,
+                            egui::Color32::from_rgba_unmultiplied(16, 22, 26, 205),
+                        );
+                        painter.rect_stroke(
+                            bar_rect,
+                            4.0,
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(98, 114, 104)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let slot_w = (bar_w - 150.0) / 5.0;
+                        for (i, slot) in igi_gameplay::WeaponSlot::ALL.iter().enumerate() {
+                            let active = *slot == self.igi_inv.active;
+                            let srect = egui::Rect::from_min_size(
+                                egui::pos2(bar_rect.min.x + 6.0 + (i as f32) * slot_w, bar_rect.min.y + 4.0),
+                                egui::vec2((slot_w - 4.0).max(16.0), bar_h - 8.0),
+                            );
+                            if active {
+                                painter.rect_filled(
+                                    srect,
+                                    2.0,
+                                    egui::Color32::from_rgba_unmultiplied(88, 114, 78, 210),
+                                );
+                            }
+                            painter.text(
+                                srect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                slot.label(),
+                                egui::FontId::monospace(10.0),
+                                if active {
+                                    egui::Color32::from_rgb(236, 244, 232)
+                                } else {
+                                    egui::Color32::from_rgb(154, 166, 158)
+                                },
+                            );
+                        }
+                        painter.text(
+                            egui::pos2(bar_rect.max.x - 10.0, bar_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format!(
+                                "{} | OBJ {}/{}",
+                                self.igi_inv.ammo_readout(),
+                                self.igi_inv.objectives_done,
+                                self.igi_inv.objectives_total
+                            ),
+                            egui::FontId::monospace(10.5),
+                            egui::Color32::from_rgb(214, 198, 128),
+                        );
+                        if self.igi_inv.muzzle_frames > 0 {
+                            let kick = self.igi_inv.recoil_px;
+                            painter.circle_filled(
+                                egui::pos2(rect.center().x, rect.center().y - kick * 0.4),
+                                7.0 + kick * 0.4,
+                                egui::Color32::from_rgba_unmultiplied(255, 214, 120, 170),
+                            );
+                        }
+                    }
+                    // IGI heightfield terrain & entity pass
+                    {
+                        let bc = self.sim.spec.world.bounds_chunks;
+                        let cs = self.sim.spec.world.chunk_size.max(1);
+                        let world_w = (bc[0] * cs).max(1) as f32;
+                        let world_d = (bc[2] * cs).max(1) as f32;
+                        let center = [world_w * 0.5, world_d * 0.5];
+                        let half = [world_w * 0.14, world_d * 0.14];
+
+                        let t_eye = [
+                            frame.player_pos[0],
+                            frame.player_pos[1] + self.fp_cam.eye_height,
+                            frame.player_pos[2],
+                        ];
+                        let cy = self.fp_cam.yaw_rad.cos();
+                        let sy = self.fp_cam.yaw_rad.sin();
+                        let cp = self.fp_cam.pitch_rad.cos();
+                        let sp = self.fp_cam.pitch_rad.sin();
+                        let focal = (rect.height().max(1.0) * 0.5)
+                            / (self.fp_cam.fov_deg.to_radians() * 0.5).tan();
+
+                        let project_w = |wx: f32, wy: f32, wz: f32| -> Option<(egui::Pos2, f32)> {
+                            let rx = wx - t_eye[0];
+                            let ry = wy - t_eye[1];
+                            let rz = wz - t_eye[2];
+                            let cam_x = rx * (-sy) + rz * cy;
+                            let cam_z = rx * cy + rz * sy;
+                            let cam_y = ry * cp - cam_z * sp;
+                            let depth = ry * sp + cam_z * cp;
+                            if depth <= 8.0 || depth > 680.0 {
+                                return None;
+                            }
+                            let nx = cam_x / depth;
+                            let ny = cam_y / depth;
+                            if nx.abs() > 2.6 || ny.abs() > 2.6 {
+                                return None;
+                            }
+                            let sx = rect.center().x + nx * focal;
+                            let sy_px = rect.center().y - ny * focal;
+                            Some((egui::pos2(sx, sy_px), depth))
+                        };
+
+                        struct TerrainQuad {
+                            depth: f32,
+                            pts: [egui::Pos2; 4],
+                            color: egui::Color32,
+                        }
+                        let mut quads: Vec<TerrainQuad> = Vec::new();
+
+if wf_grid_terrain_enabled() {
+                            let grid_rings = [
+                                (8.0_f32, 144.0_f32, 0.0_f32, 240_u8),
+                                (32.0_f32, 640.0_f32, 144.0_f32, 210_u8),
+                            ];
+                            let mut grid_quads: Vec<TerrainQuad> = Vec::new();
+                            let proj_cam = |wx: f32, wy: f32, wz: f32| -> Option<(egui::Pos2, f32)> {
+                                let rx = wx - t_eye[0];
+                                let ry = wy - t_eye[1];
+                                let rz = wz - t_eye[2];
+                                let cam_x = rx * (-sy) + rz * cy;
+                                let cam_z = rx * cy + rz * sy;
+                                let cam_y = ry * cp - cam_z * sp;
+                                let depth = ry * sp + cam_z * cp;
+                                if !depth.is_finite() || depth < 8.0 || depth > 680.0 {
+                                    return None;
+                                }
+                                let nx = cam_x / depth;
+                                let ny = cam_y / depth;
+                                if nx.abs() > 2.8 || ny.abs() > 2.8 {
+                                    return None;
+                                }
+                                Some((
+                                    egui::pos2(rect.center().x + nx * focal, rect.center().y - ny * focal),
+                                    depth,
+                                ))
+                            };
+
+                            for (ring_i, (step, max_r, min_r, alpha)) in grid_rings.iter().enumerate() {
+                                let (step, max_r, min_r, alpha) = (*step, *max_r, *min_r, *alpha);
+                                let gx0 = ((t_eye[0] - max_r) / step).floor() as i32;
+                                let gx1 = ((t_eye[0] + max_r) / step).ceil() as i32;
+                                let gz0 = ((t_eye[2] - max_r) / step).floor() as i32;
+                                let gz1 = ((t_eye[2] + max_r) / step).ceil() as i32;
+
+                                for gx in gx0..=gx1 {
+                                    for gz in gz0..=gz1 {
+                                        let x0 = gx as f32 * step;
+                                        let z0 = gz as f32 * step;
+                                        let x1 = x0 + step;
+                                        let z1 = z0 + step;
+                                        let cx = x0 + step * 0.5;
+                                        let cz = z0 + step * 0.5;
+                                        let dist_sq = (cx - t_eye[0]).powi(2) + (cz - t_eye[2]).powi(2);
+                                        if dist_sq > max_r * max_r || dist_sq < min_r * min_r {
+                                            continue;
+                                        }
+                                        if ring_i > 0 && dist_sq < 144.0_f32 * 144.0_f32 {
+                                            continue;
+                                        }
+
+                                        let (h_c, biome) = igi_entities::sample_igi_terrain(cx, cz, center, half);
+                                        let q_h = (h_c / 2.0).round() * 2.0;
+                                        if q_h < 0.25 && biome == igi_entities::TerrainBiome::RoadShoulder {
+                                            continue;
+                                        }
+
+                                        let dist = dist_sq.sqrt();
+                                        let fog_t = ((dist - 140.0) / 520.0).clamp(0.0, 0.88);
+                                        let base = igi_entities::lit_biome_rgb(biome, cx, cz, q_h, center, half);
+                                        let fog = [96.0_f32, 110.0, 122.0];
+                                        let col = |shade: f32| -> egui::Color32 {
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                ((base[0] as f32 * shade) * (1.0 - fog_t) + fog[0] * fog_t).clamp(0.0, 255.0) as u8,
+                                                ((base[1] as f32 * shade) * (1.0 - fog_t) + fog[1] * fog_t).clamp(0.0, 255.0) as u8,
+                                                ((base[2] as f32 * shade) * (1.0 - fog_t) + fog[2] * fog_t).clamp(0.0, 255.0) as u8,
+                                                alpha,
+                                            )
+                                        };
+
+                                        // Top cap of stepped grid column (skip if far above camera to avoid ceiling/sheet glitches)
+                                        if t_eye[1] >= q_h - 4.0 {
+                                        if let (Some((p0, d0)), Some((p1, d1)), Some((p2, d2)), Some((p3, d3))) = (
+                                            proj_cam(x0, q_h, z0),
+                                            proj_cam(x1, q_h, z0),
+                                            proj_cam(x1, q_h, z1),
+                                            proj_cam(x0, q_h, z1),
+                                        ) {
+                                            let min_d = d0.min(d1).min(d2).min(d3);
+                                            let max_d = d0.max(d1).max(d2).max(d3);
+                                            if (max_d - min_d) <= (step * 1.5).max(16.0) {
+                                                grid_quads.push(TerrainQuad {
+                                                    depth: (d0 + d1 + d2 + d3) * 0.25,
+                                                    pts: [p0, p1, p2, p3],
+                                                    color: col(1.0),
+                                                });
+                                            }
+                                        }
+                                        }
+
+                                        // Exposed cliff skirts where neighbor column is lower
+                                        let neighbors = [
+                                            (cx, cz - step, x0, z0, x1, z0, 0.84_f32),
+                                            (cx + step, cz, x1, z0, x1, z1, 0.76_f32),
+                                            (cx, cz + step, x1, z1, x0, z1, 0.70_f32),
+                                            (cx - step, cz, x0, z1, x0, z0, 0.78_f32),
+                                        ];
+                                        for (nx_w, nz_w, sx0, sz0, sx1, sz1, shade) in neighbors {
+                                            let (nh, _) = igi_entities::sample_igi_terrain(nx_w, nz_w, center, half);
+                                            let nq_h = (nh / 2.0).round() * 2.0;
+                                            if q_h - nq_h >= 2.0 {
+                                                if let (Some((b0, db0)), Some((b1, db1)), Some((t1, dt1)), Some((t0, dt0))) = (
+                                                    proj_cam(sx0, nq_h, sz0),
+                                                    proj_cam(sx1, nq_h, sz1),
+                                                    proj_cam(sx1, q_h, sz1),
+                                                    proj_cam(sx0, q_h, sz0),
+                                                ) {
+                                                    let min_d = db0.min(db1).min(dt1).min(dt0);
+                                                    let max_d = db0.max(db1).max(dt1).max(dt0);
+                                                    if (max_d - min_d) <= (step * 1.5).max(16.0) {
+                                                        grid_quads.push(TerrainQuad {
+                                                            depth: (db0 + db1 + dt1 + dt0) * 0.25,
+                                                            pts: [b0, b1, t1, t0],
+                                                            color: col(shade),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            grid_quads.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+                            let clipped = painter.with_clip_rect(rect);
+                            let max_span_x = rect.width() * 0.55;
+                            let max_span_y = rect.height() * 0.55;
+                            for q in grid_quads {
+                                let min_x = q.pts.iter().map(|pt| pt.x).fold(f32::INFINITY, f32::min);
+                                let max_x = q.pts.iter().map(|pt| pt.x).fold(f32::NEG_INFINITY, f32::max);
+                                let min_y = q.pts.iter().map(|pt| pt.y).fold(f32::INFINITY, f32::min);
+                                let max_y = q.pts.iter().map(|pt| pt.y).fold(f32::NEG_INFINITY, f32::max);
+                                if (max_x - min_x) > max_span_x || (max_y - min_y) > max_span_y {
+                                    continue;
+                                }
+                                draw_guarded_poly(&clipped, rect, q.pts.to_vec(), q.color, egui::Stroke::NONE);
+                            }
+                        } else {
+                        let lod_rings = [
+                            (7.0_f32, 130.0_f32, 0.0_f32),
+                            (28.0_f32, 680.0_f32, 120.0_f32),
+                        ];
+                        for (_ring_idx, (step, max_r, min_r)) in lod_rings.iter().enumerate() {
+                            let (step, max_r, min_r) = (*step, *max_r, *min_r);
+                            let gx0 = ((t_eye[0] - max_r) / step).floor() as i32;
+                            let gx1 = ((t_eye[0] + max_r) / step).ceil() as i32;
+                            let gz0 = ((t_eye[2] - max_r) / step).floor() as i32;
+                            let gz1 = ((t_eye[2] + max_r) / step).ceil() as i32;
+
+                            for gx in gx0..=gx1 {
+                                for gz in gz0..=gz1 {
+                                    let x0 = (gx as f32) * step;
+                                    let z0 = (gz as f32) * step;
+                                    let cx = x0 + step * 0.5;
+                                    let cz = z0 + step * 0.5;
+                                    let r_dist = (cx - t_eye[0]).hypot(cz - t_eye[2]);
+                                    if r_dist < min_r || r_dist > max_r {
+                                        continue;
+                                    }
+
+                                    let x1 = x0 + step;
+                                    let z1 = z0 + step;
+                                    let (y00, b00) = igi_entities::sample_igi_terrain(x0, z0, center, half);
+                                    let (y10, _) = igi_entities::sample_igi_terrain(x1, z0, center, half);
+                                    let (y11, _) = igi_entities::sample_igi_terrain(x1, z1, center, half);
+                                    let (y01, _) = igi_entities::sample_igi_terrain(x0, z1, center, half);
+
+                                    if y00.max(y10).max(y11).max(y01) < 0.25
+                                        && b00 == igi_entities::TerrainBiome::RoadShoulder
+                                    {
+                                        continue;
+                                    }
+
+                                    if let (Some((p00, d0)), Some((p10, d1)), Some((p11, d2)), Some((p01, d3))) = (
+                                        project_w(x0, y00, z0),
+                                        project_w(x1, y10, z0),
+                                        project_w(x1, y11, z1),
+                                        project_w(x0, y01, z1),
+                                    ) {
+                                        let avg_d = (d0 + d1 + d2 + d3) * 0.25;
+                                        let fog_t = ((avg_d - 140.0) / 520.0).clamp(0.0, 0.88);
+                                        let base = igi_entities::lit_biome_rgb(b00, cx, cz, y00, center, half);
+                                        let fog = [96.0_f32, 110.0, 122.0];
+let depths = [d0, d1, d2, d3];
+                                            let min_d = depths.iter().copied().fold(f32::INFINITY, f32::min);
+                                            let max_d = depths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                            if (max_d - min_d) > step * 3.5 {
+                                                continue;
+                                            }
+                                                                                        let depths = [d0, d1, d2, d3];
+                                            let min_d = depths.iter().copied().fold(f32::INFINITY, f32::min);
+                                            let max_d = depths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                            if (max_d - min_d) > (step * 1.75).max(24.0) || min_d < 10.0 {
+                                                continue;
+                                            }
+                                            let v01 = [p10.x - p00.x, p10.y - p00.y];
+                                            let v02 = [p11.x - p00.x, p11.y - p00.y];
+                                            let v03 = [p01.x - p00.x, p01.y - p00.y];
+                                            let c1 = v01[0] * v02[1] - v01[1] * v02[0];
+                                            let c2 = v02[0] * v03[1] - v02[1] * v03[0];
+                                            if c1.signum() != c2.signum() && c1.abs() > 1.0 && c2.abs() > 1.0 {
+                                                continue;
+                                            }
+                                        quads.push(TerrainQuad {
+                                            depth: avg_d,
+                                            pts: [p00, p10, p11, p01],
+                                            color: egui::Color32::from_rgba_unmultiplied(
+                                                (base[0] as f32 * (1.0 - fog_t) + fog[0] * fog_t) as u8,
+                                                (base[1] as f32 * (1.0 - fog_t) + fog[1] * fog_t) as u8,
+                                                (base[2] as f32 * (1.0 - fog_t) + fog[2] * fog_t) as u8,
+                                                228,
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        // Outdoor entity silhouettes (pines, bushes, fuel tanks, sandbags, masts)
+                        let entities = igi_entities::generate_outdoor_entities(world_w, world_d, center, half);
+                        for ent in entities {
+                            let dx = ent.pos[0] - t_eye[0];
+                            let dz = ent.pos[2] - t_eye[2];
+                            let dist = dx.hypot(dz);
+                            if dist > 420.0 {
+                                continue;
+                            }
+                            let fog_t = ((dist - 25.0) / 95.0).clamp(0.0, 0.78);
+                            let fog = [92.0_f32, 104.0, 114.0];
+                            let mix = |rgb: [f32; 3], a: u8| -> egui::Color32 {
+                                egui::Color32::from_rgba_unmultiplied(
+                                    (rgb[0] * (1.0 - fog_t) + fog[0] * fog_t) as u8,
+                                    (rgb[1] * (1.0 - fog_t) + fog[1] * fog_t) as u8,
+                                    (rgb[2] * (1.0 - fog_t) + fog[2] * fog_t) as u8,
+                                    a,
+                                )
+                            };
+
+                            match ent.kind {
+                                igi_entities::EntityKind::PineTree => {
+                                    // Static world-locked conifer (no camera-yaw sliding)
+                                    let px_scale = (focal / dist.max(1.0)).clamp(0.12, 2.2);
+                                    let wind = ((frame.tick as f32) * 0.015 + ent.pos[0] * 0.13 + ent.pos[2] * 0.09).sin() * 0.04;
+                                    let tree_h = (ent.height * 0.72).max(4.5);
+                                    let base_r = (ent.radius * 1.15).max(1.6);
+
+                                    // 1. Grounded contact shadow on terrain
+                                    if let Some((g_pt, _)) = project_w(ent.pos[0], ent.pos[1] + 0.05, ent.pos[2]) {
+                                        painter.circle_filled(
+                                            g_pt,
+                                            (base_r * 0.9 * px_scale).clamp(2.5, 24.0),
+                                            egui::Color32::from_rgba_unmultiplied(16, 22, 18, 120),
+                                        );
+                                    }
+
+                                    // 2. Anchored bark trunk
+                                    if let (Some((tb0, _)), Some((tb1, _))) = (
+                                        project_w(ent.pos[0], ent.pos[1], ent.pos[2]),
+                                        project_w(ent.pos[0], ent.pos[1] + tree_h * 0.24, ent.pos[2]),
+                                    ) {
+                                        if safe_seg_valid(tb0, tb1, rect) {
+                                            painter.line_segment(
+                                                [tb0, tb1],
+                                                egui::Stroke::new(
+                                                    (base_r * 0.32 * px_scale).clamp(2.5, 10.0),
+                                                    mix([56.0, 41.0, 30.0], 248),
+                                                ),
+                                            );
+                                        }
+                                    }
+
+                                    // 3. Fixed world-axis crossed conifer skirts (X-aligned + Z-aligned)
+                                    let tiers: [(f32, f32, f32, [f32; 3]); 5] = [
+                                        (0.16, 0.46, 1.00, [24.0, 44.0, 30.0]),
+                                        (0.32, 0.62, 0.86, [28.0, 50.0, 34.0]),
+                                        (0.48, 0.76, 0.70, [33.0, 57.0, 39.0]),
+                                        (0.64, 0.89, 0.50, [39.0, 65.0, 44.0]),
+                                        (0.78, 1.00, 0.28, [48.0, 75.0, 51.0]),
+                                    ];
+                                    let axes: [(f32, f32, f32); 2] = [
+                                        (1.0, 0.0, 1.06),
+                                        (0.0, 1.0, 0.94),
+                                    ];
+                                    for (t_idx, (y0_f, y1_f, r_f, rgb)) in tiers.iter().enumerate() {
+                                        let y0 = ent.pos[1] + tree_h * y0_f;
+                                        let y1 = ent.pos[1] + tree_h * y1_f;
+                                        let rad = base_r * r_f;
+                                        let tip_x = ent.pos[0] + wind * (0.2 + t_idx as f32 * 0.08);
+                                        let tip_z = ent.pos[2] + wind * 0.4;
+
+                                        for (ax_x, ax_z, shade_mul) in axes {
+                                            let dx = ax_x * rad;
+                                            let dz = ax_z * rad;
+                                            if let (Some((l, _)), Some((r, _)), Some((tip, _))) = (
+                                                project_w(ent.pos[0] - dx, y0, ent.pos[2] - dz),
+                                                project_w(ent.pos[0] + dx, y0, ent.pos[2] + dz),
+                                                project_w(tip_x, y1, tip_z),
+                                            ) {
+                                                let poly = [l, r, tip];
+                                                if safe_poly_valid(&poly, rect) {
+                                                    let tone = [
+                                                        (rgb[0] * shade_mul).min(240.0),
+                                                        (rgb[1] * shade_mul).min(240.0),
+                                                        (rgb[2] * shade_mul).min(240.0),
+                                                    ];
+                                                    draw_guarded_poly(&painter, rect, 
+                                                        poly.to_vec(),
+                                                        mix(tone, 238),
+                                                        egui::Stroke::NONE,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                igi_entities::EntityKind::BushCluster => {
+                                    let rad = (ent.radius * focal / dist.max(1.0)).clamp(3.0, 18.0);
+                                    for (ox, oz, oy, sc, col) in [
+                                        (-0.45_f32, 0.0_f32, 0.45_f32, 0.78_f32, [52.0_f32, 82.0, 44.0]),
+                                        (0.45_f32, 0.1_f32, 0.42_f32, 0.74_f32, [58.0_f32, 88.0, 48.0]),
+                                        (0.0_f32, -0.1_f32, 0.72_f32, 0.96_f32, [74.0_f32, 106.0, 58.0]),
+                                    ] {
+                                        if let Some((pt, _)) = project_w(ent.pos[0] + ox, ent.pos[1] + oy, ent.pos[2] + oz) {
+                                            painter.circle_filled(pt, rad * sc, mix(col, 222));
+                                        }
+                                    }
+                                }
+                                igi_entities::EntityKind::SandbagRun => {
+                                    let r = ent.radius;
+                                    if let (Some((p0, _)), Some((p1, _)), Some((p2, _)), Some((p3, _))) = (
+                                        project_w(ent.pos[0] - r, ent.pos[1], ent.pos[2]),
+                                        project_w(ent.pos[0] + r, ent.pos[1], ent.pos[2]),
+                                        project_w(ent.pos[0] + r, ent.pos[1] + ent.height, ent.pos[2]),
+                                        project_w(ent.pos[0] - r, ent.pos[1] + ent.height, ent.pos[2]),
+                                    ) {
+                                        draw_guarded_poly(&painter, rect, 
+                                            vec![p0, p1, p2, p3],
+                                            mix([146.0, 134.0, 102.0], 230),
+                                            egui::Stroke::NONE,
+                                        )
+                                    }
+                                }
+                                igi_entities::EntityKind::FuelTank => {
+                                    if let (Some((base_pt, _)), Some((top_pt, _))) = (
+                                        project_w(ent.pos[0], ent.pos[1], ent.pos[2]),
+                                        project_w(ent.pos[0], ent.pos[1] + ent.height, ent.pos[2]),
+                                    ) {
+                                        let rad = (ent.radius * focal / dist.max(1.0)).clamp(4.0, 28.0);
+                                        if safe_seg_valid(base_pt, top_pt, rect) {
+                                            painter.line_segment([base_pt, top_pt], egui::Stroke::new((rad * 2.1).max(3.0), mix([112.0, 120.0, 128.0], 240)),);
+                                        }
+                                        painter.circle_filled(base_pt, (rad * 1.05).max(2.0), mix([88.0, 96.0, 104.0], 230));
+                                        painter.circle_filled(top_pt, rad * 0.65, mix([172.0, 74.0, 58.0], 235));
+                                    }
+                                }
+                                igi_entities::EntityKind::AntennaMast => {
+                                    if let (Some((base_pt, _)), Some((top_pt, _))) = (
+                                        project_w(ent.pos[0], ent.pos[1], ent.pos[2]),
+                                        project_w(ent.pos[0], ent.pos[1] + ent.height, ent.pos[2]),
+                                    ) {
+                                        if safe_seg_valid(base_pt, top_pt, rect) {
+                                            painter.line_segment([base_pt, top_pt], egui::Stroke::new(2.0_f32, mix([178.0, 184.0, 190.0], 230)),);
+                                        }
+                                        painter.circle_filled(top_pt, 3.0, egui::Color32::from_rgb(220, 68, 56));
+                                    }
+                                }
+                            }
+                        }
+
+                        quads.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+                        let clipped = painter.with_clip_rect(rect);
+                        for q in quads {
+                            let min_x = q.pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                            let max_x = q.pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+                            let min_y = q.pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                            let max_y = q.pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                            if (max_x - min_x) > rect.width() * 0.75 || (max_y - min_y) > rect.height() * 0.75 {
+                                continue;
+                            }
+                            if safe_poly_valid(&q.pts, rect) {
+                                draw_guarded_poly(&clipped, rect, q.pts.to_vec(), q.color, egui::Stroke::NONE);
+                            }
+                        }
+                        }
+                    }
+
+                    // First-person IGI weapon viewmodel silhouette (bottom-right)
+                    {
+                        let recoil = self.igi_inv.recoil_px;
+                        let base_x = rect.max.x - 150.0 + recoil * 0.45;
+                        let base_y = (rect.max.y - 78.0).max(rect.min.y + 40.0) + recoil * 0.85;
+                        let gun_col = match self.igi_inv.active {
+                            igi_gameplay::WeaponSlot::Knife => egui::Color32::from_rgb(168, 174, 178),
+                            igi_gameplay::WeaponSlot::Pistol => egui::Color32::from_rgb(66, 72, 78),
+                            igi_gameplay::WeaponSlot::Rifle => egui::Color32::from_rgb(54, 62, 56),
+                            igi_gameplay::WeaponSlot::Binoculars => egui::Color32::from_rgb(48, 58, 66),
+                            igi_gameplay::WeaponSlot::Medkit => egui::Color32::from_rgb(198, 204, 208),
+                        };
+                        let receiver = egui::Rect::from_min_size(
+                            egui::pos2(base_x, base_y - 18.0),
+                            egui::vec2(106.0, 26.0),
+                        );
+                        painter.rect_filled(receiver, 3.0, gun_col);
+                        let barrel = egui::Rect::from_min_size(
+                            egui::pos2(base_x - 36.0, base_y - 12.0),
+                            egui::vec2(44.0, 8.0),
+                        );
+                        painter.rect_filled(barrel, 1.5, egui::Color32::from_rgb(36, 40, 44));
+                        if self.igi_inv.muzzle_frames > 0 {
+                            painter.circle_filled(
+                                egui::pos2(barrel.min.x - 4.0, barrel.center().y),
+                                9.0,
+                                egui::Color32::from_rgba_unmultiplied(255, 212, 110, 210),
+                            );
+                        }
+                    }
 
                     let eye = [
                         frame.player_pos[0],
@@ -1109,14 +2055,14 @@ if ent.kind == "npc" {
                                     let p2 =
                                         self.camera.project(xf + 1.0, yf + 1.0, zf + 1.0, origin);
                                     let p3 = self.camera.project(xf, yf + 1.0, zf + 1.0, origin);
-                                    painter.add(egui::Shape::convex_polygon(
+                                    draw_guarded_poly(&painter, rect, 
                                         vec![p0, p1, p2, p3],
                                         shade(base, 1.12),
                                         egui::Stroke::new(
                                             0.5_f32,
                                             egui::Color32::from_black_alpha(60),
                                         ),
-                                    ));
+                                    )
                                 }
 
                                 if front_z_air {
@@ -1125,11 +2071,11 @@ if ent.kind == "npc" {
                                     let p2 =
                                         self.camera.project(xf + 1.0, yf + 1.0, zf + 1.0, origin);
                                     let p3 = self.camera.project(xf, yf + 1.0, zf + 1.0, origin);
-                                    painter.add(egui::Shape::convex_polygon(
+                                    draw_guarded_poly(&painter, rect, 
                                         vec![p0, p1, p2, p3],
                                         shade(base, 0.85),
                                         egui::Stroke::NONE,
-                                    ));
+                                    )
                                 }
 
                                 if front_x_air {
@@ -1138,11 +2084,11 @@ if ent.kind == "npc" {
                                     let p2 =
                                         self.camera.project(xf + 1.0, yf + 1.0, zf + 1.0, origin);
                                     let p3 = self.camera.project(xf + 1.0, yf + 1.0, zf, origin);
-                                    painter.add(egui::Shape::convex_polygon(
+                                    draw_guarded_poly(&painter, rect, 
                                         vec![p0, p1, p2, p3],
                                         shade(base, 0.65),
                                         egui::Stroke::NONE,
-                                    ));
+                                    )
                                 }
                             }
                         }
@@ -1181,11 +2127,11 @@ if ent.kind == "npc" {
                             ([3, 2, 6, 7], 1.12),
                         ];
                         for (idx, sh) in faces {
-                            painter.add(egui::Shape::convex_polygon(
+                            draw_guarded_poly(&painter, rect, 
                                 vec![proj[idx[0]], proj[idx[1]], proj[idx[2]], proj[idx[3]]],
                                 shade(rgb, sh),
                                 egui::Stroke::new(0.6_f32, egui::Color32::from_black_alpha(95)),
-                            ));
+                            )
                         }
                     };
 
@@ -1502,6 +2448,99 @@ fn yaw_toward_core(sim: &CpuSim3D) -> f32 {
     dz.atan2(dx)
 }
 
+fn wf_grid_terrain_enabled() -> bool {
+    std::env::var("WF_TERRAIN_GRID")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(true)
+}
+
+fn draw_guarded_poly(
+    painter: &egui::Painter,
+    clip: egui::Rect,
+    pts: Vec<egui::Pos2>,
+    fill: egui::Color32,
+    stroke: egui::Stroke,
+) {
+    if !safe_poly_valid(&pts, clip) {
+        let max_edge = pts.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).fold(0.0_f32, f32::max);
+        if max_edge > clip.width().max(clip.height()) * 0.6 {
+        }
+        return;
+    }
+    // Reject near-zero-area or extreme-aspect slivers that cause sky streaks
+    let mut area2 = 0.0_f32;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    if area2.abs() < 1.5 {
+        return;
+    }
+    let pad = 120.0_f32;
+    if pts.iter().any(|pt| {
+        pt.x < clip.min.x - pad || pt.x > clip.max.x + pad
+            || pt.y < clip.min.y - pad || pt.y > clip.max.y + pad
+    }) {
+        return;
+    }
+    painter.with_clip_rect(clip).add(egui::Shape::convex_polygon(pts, fill, stroke));
+}
+
+fn safe_seg_valid(a: egui::Pos2, b: egui::Pos2, clip: egui::Rect) -> bool {
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return false;
+    }
+    let span = (b.x - a.x).hypot(b.y - a.y);
+    let max_span = clip.width().max(clip.height()) * 0.95;
+    if span > max_span {
+        return false;
+    }
+    let pad = 180.0_f32;
+    let a_ok = a.x >= clip.min.x - pad && a.x <= clip.max.x + pad
+        && a.y >= clip.min.y - pad && a.y <= clip.max.y + pad;
+    let b_ok = b.x >= clip.min.x - pad && b.x <= clip.max.x + pad
+        && b.y >= clip.min.y - pad && b.y <= clip.max.y + pad;
+    if !(a_ok && b_ok) {
+        if span > clip.width().max(clip.height()) * 0.5 {
+        }
+        return false;
+    }
+    true
+}
+
+fn safe_poly_valid(pts: &[egui::Pos2], clip: egui::Rect) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for pt in pts {
+        if !pt.x.is_finite() || !pt.y.is_finite() {
+            return false;
+        }
+        min_x = min_x.min(pt.x);
+        min_y = min_y.min(pt.y);
+        max_x = max_x.max(pt.x);
+        max_y = max_y.max(pt.y);
+    }
+    let pad = 260.0_f32;
+    if max_x < clip.min.x - pad || min_x > clip.max.x + pad || max_y < clip.min.y - pad || min_y > clip.max.y + pad {
+        return false;
+    }
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    if w > clip.width() * 1.4 || h > clip.height() * 1.4 {
+        return false;
+    }
+    // Reject thin near-plane streaks spanning across the viewport
+    let min_dim = w.min(h).max(0.001);
+    let max_dim = w.max(h);
+    (max_dim / min_dim) < 18.0 || max_dim < clip.width() * 0.45
+}
+
 fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSpec3D {
     let mut spec = WorldSpec3D::starter();
     spec.meta.name = format!("IGI Sector {}x{}", sector.width, sector.depth);
@@ -1529,54 +2568,58 @@ fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSp
 
     spec.world.fills.clear();
 
-    // Outer grass terrain + inner tarmac compound apron
+    // Base grass field + dirt/gravel perimeter shoulder + tarmac compound apron
+    spec.world.fills.push(FillBox3D { from: [0, 0, 0], to: [max_x - 1, 0, max_z - 1], material: 5 });
+    // Dirt border around perimeter wall
     spec.world.fills.push(FillBox3D {
-        from: [0, 0, 0],
-        to: [max_x - 1, 0, max_z - 1],
-        material: 5,
+        from: [(x0 - 2).max(0), 0, (z0 - 2).max(0)],
+        to: [(x1 + 2).min(max_x - 1), 0, (z1 + 2).min(max_z - 1)],
+        material: 9,
     });
-    spec.world.fills.push(FillBox3D {
-        from: [x0, 0, z0],
-        to: [x1, 0, z1],
-        material: 1,
-    });
+    // Tarmac deck inside walls
+    spec.world.fills.push(FillBox3D { from: [x0, 0, z0], to: [x1, 0, z1], material: 1 });
 
-    // Main approach road from south edge into compound gate
+    // Gravel / sand approach road shoulders + tarmac spine
     let road_hw = 2;
+    spec.world.fills.push(FillBox3D {
+        from: [(mid_x - road_hw - 1).max(0), 0, 0],
+        to: [(mid_x + road_hw + 1).min(max_x - 1), 0, z1],
+        material: 10,
+    });
     spec.world.fills.push(FillBox3D {
         from: [(mid_x - road_hw).max(0), 0, 0],
         to: [(mid_x + road_hw).min(max_x - 1), 0, z1],
         material: 1,
     });
 
-    // Perimeter blast walls with south checkpoint opening
-    let wall_h = 4.min(max_y - 1);
-    let gate_half = 3;
-    // North wall
-    spec.world.fills.push(FillBox3D { from: [x0, 1, z1], to: [x1, wall_h, z1], material: 2 });
-    // West & East walls
-    spec.world.fills.push(FillBox3D { from: [x0, 1, z0], to: [x0, wall_h, z1], material: 2 });
-    spec.world.fills.push(FillBox3D { from: [x1, 1, z0], to: [x1, wall_h, z1], material: 2 });
-    // South wall split around gate
-    if mid_x - gate_half > x0 {
-        spec.world.fills.push(FillBox3D {
-            from: [x0, 1, z0],
-            to: [mid_x - gate_half - 1, wall_h, z0],
-            material: 2,
-        });
-    }
-    if mid_x + gate_half < x1 {
-        spec.world.fills.push(FillBox3D {
-            from: [mid_x + gate_half + 1, 1, z0],
-            to: [x1, wall_h, z0],
-            material: 2,
-        });
+    // Subtle interior grass strips along outer courtyard walls (IGI base look)
+    for (gx0, gx1) in [(x0 + 1, x0 + 2), (x1 - 2, x1 - 1)] {
+        spec.world.fills.push(FillBox3D { from: [gx0, 0, z0 + 1], to: [gx1, 0, z1 - 1], material: 5 });
     }
 
-    // Gatehouse pillars + overhead gantry
+    // Perimeter blast walls with dark coping cap & south checkpoint opening
+    let wall_h = 4.min(max_y - 1);
+    let gate_half = 3;
+    let push_wall = |fills: &mut Vec<FillBox3D>, from: [i32; 3], to: [i32; 3]| {
+        fills.push(FillBox3D { from, to, material: 2 });
+        // Dark concrete/slate coping cap on top edge
+        fills.push(FillBox3D { from: [from[0], to[1], from[2]], to, material: 4 });
+    };
+    push_wall(&mut spec.world.fills, [x0, 1, z1], [x1, wall_h, z1]);
+    push_wall(&mut spec.world.fills, [x0, 1, z0], [x0, wall_h, z1]);
+    push_wall(&mut spec.world.fills, [x1, 1, z0], [x1, wall_h, z1]);
+    if mid_x - gate_half > x0 {
+        push_wall(&mut spec.world.fills, [x0, 1, z0], [mid_x - gate_half - 1, wall_h, z0]);
+    }
+    if mid_x + gate_half < x1 {
+        push_wall(&mut spec.world.fills, [mid_x + gate_half + 1, 1, z0], [x1, wall_h, z0]);
+    }
+
+    // South checkpoint gatehouse (olive steel pillars, dark gantry, hazard bumper)
     let gantry_h = (wall_h + 2).min(max_y - 1);
     for gx in [mid_x - gate_half, mid_x + gate_half] {
         spec.world.fills.push(FillBox3D { from: [gx, 1, z0], to: [gx, gantry_h, z0], material: 3 });
+        spec.world.fills.push(FillBox3D { from: [gx, 1, z0], to: [gx, 1, z0], material: 8 });
     }
     spec.world.fills.push(FillBox3D {
         from: [mid_x - gate_half, gantry_h, z0],
@@ -1584,37 +2627,70 @@ fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSp
         material: 4,
     });
 
-    // Corner guard towers
+    // Corner guard towers with recessed glass lookout slit & overhang roof
     let tower_h = (wall_h + 3).min(max_y - 1);
     for (tx, tz) in [(x0, z0), (x1, z0), (x0, z1), (x1, z1)] {
+        let tx0 = (tx - 1).max(0);
+        let tx1 = (tx + 1).min(max_x - 1);
+        let tz0 = (tz - 1).max(0);
+        let tz1 = (tz + 1).min(max_z - 1);
+        spec.world.fills.push(FillBox3D { from: [tx0, 1, tz0], to: [tx1, tower_h, tz1], material: 2 });
+        if tower_h >= 5 {
+            spec.world.fills.push(FillBox3D {
+                from: [tx0, tower_h - 1, tz0],
+                to: [tx1, tower_h - 1, tz1],
+                material: 14,
+            });
+        }
         spec.world.fills.push(FillBox3D {
-            from: [(tx - 1).max(0), 1, (tz - 1).max(0)],
-            to: [(tx + 1).min(max_x - 1), tower_h, (tz + 1).min(max_z - 1)],
-            material: 3,
-        });
-        spec.world.fills.push(FillBox3D {
-            from: [(tx - 1).max(0), tower_h, (tz - 1).max(0)],
-            to: [(tx + 1).min(max_x - 1), tower_h, (tz + 1).min(max_z - 1)],
+            from: [(tx0 - 1).max(0), tower_h, (tz0 - 1).max(0)],
+            to: [(tx1 + 1).min(max_x - 1), tower_h, (tz1 + 1).min(max_z - 1)],
             material: 4,
         });
     }
 
-    // HQ / Radar Bunker (north-center)
-    let hq_x0 = (mid_x - 5).max(x0 + 2);
-    let hq_x1 = (mid_x + 5).min(x1 - 2);
-    let hq_z0 = (z1 - 7).max(z0 + 4);
+    // IGI-style HQ / Radar Building (concrete plinth, olive body, glass window band, overhanging roof)
+    let hq_x0 = (mid_x - 6).max(x0 + 3);
+    let hq_x1 = (mid_x + 6).min(x1 - 3);
+    let hq_z0 = (z1 - 8).max(z0 + 5);
     let hq_z1 = (z1 - 2).min(z1 - 1);
     let hq_h = 5.min(max_y - 1);
-    spec.world.fills.push(FillBox3D { from: [hq_x0, 1, hq_z0], to: [hq_x1, hq_h, hq_z1], material: 3 });
+    spec.world.fills.push(FillBox3D { from: [hq_x0, 1, hq_z0], to: [hq_x1, 1, hq_z1], material: 2 });
+    spec.world.fills.push(FillBox3D { from: [hq_x0, 2, hq_z0], to: [hq_x1, hq_h - 1, hq_z1], material: 3 });
+    // Horizontal recessed window band on HQ
+    if hq_h >= 4 {
+        spec.world.fills.push(FillBox3D {
+            from: [hq_x0 + 1, 3, hq_z0],
+            to: [hq_x1 - 1, 3, hq_z1],
+            material: 14,
+        });
+    }
+    // Overhanging roof slab + parapet trim
     spec.world.fills.push(FillBox3D {
         from: [(hq_x0 - 1).max(0), hq_h, (hq_z0 - 1).max(0)],
         to: [(hq_x1 + 1).min(max_x - 1), hq_h, (hq_z1 + 1).min(max_z - 1)],
         material: 4,
     });
+    // Corner concrete buttresses on HQ
+    for (bx, bz) in [(hq_x0, hq_z0), (hq_x1, hq_z0), (hq_x0, hq_z1), (hq_x1, hq_z1)] {
+        spec.world.fills.push(FillBox3D { from: [bx, 1, bz], to: [bx, hq_h - 1, bz], material: 2 });
+    }
 
-    // Radar tower & cross-arms on HQ roof
+    // Connected radar mast rising straight through HQ roof
     let mast_top = (hq_h + 6).min(max_y - 1);
     spec.world.fills.push(FillBox3D { from: [mid_x, 1, mid_z + 2], to: [mid_x, mast_top, mid_z + 2], material: 4 });
+    if mast_top >= 6 {
+        spec.world.fills.push(FillBox3D {
+            from: [(mid_x - 2).max(0), mast_top - 1, mid_z + 2],
+            to: [(mid_x + 2).min(max_x - 1), mast_top - 1, mid_z + 2],
+            material: 8,
+        });
+        spec.world.fills.push(FillBox3D {
+            from: [mid_x, mast_top - 2, (mid_z).max(0)],
+            to: [mid_x, mast_top - 2, (mid_z + 4).min(max_z - 1)],
+            material: 3,
+        });
+    }
     if mast_top >= hq_h + 4 {
         spec.world.fills.push(FillBox3D {
             from: [(mid_x - 3).max(0), mast_top - 1, mid_z + 2],
@@ -1623,38 +2699,51 @@ fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSp
         });
     }
 
-    // Flanking warehouses (West & East)
+    // Flanking Tactical Warehouses (plinth + concrete walls + slate eave + glass bay strip)
     let wh_h = 4.min(max_y - 1);
     for (wx0, wx1) in [
-        ((x0 + 2).min(mid_x - 6), (x0 + 7).min(mid_x - 4)),
-        ((x1 - 7).max(mid_x + 4), (x1 - 2).max(mid_x + 6)),
+        ((x0 + 3).min(mid_x - 6), (x0 + 8).min(mid_x - 4)),
+        ((x1 - 8).max(mid_x + 4), (x1 - 3).max(mid_x + 6)),
     ] {
-        let wz0 = (mid_z - 4).max(z0 + 2);
-        let wz1 = (mid_z + 3).min(z1 - 2);
-        spec.world.fills.push(FillBox3D { from: [wx0, 1, wz0], to: [wx1, wh_h, wz1], material: 2 });
+        let wz0 = (mid_z - 5).max(z0 + 3);
+        let wz1 = (mid_z + 3).min(z1 - 3);
+        spec.world.fills.push(FillBox3D { from: [wx0, 1, wz0], to: [wx1, 1, wz1], material: 4 });
+        spec.world.fills.push(FillBox3D { from: [wx0, 2, wz0], to: [wx1, wh_h - 1, wz1], material: 2 });
+        if wh_h >= 4 {
+            spec.world.fills.push(FillBox3D {
+                from: [wx0, 3, wz0 + 1],
+                to: [wx1, 3, wz1 - 1],
+                material: 14,
+            });
+        }
         spec.world.fills.push(FillBox3D {
-            from: [wx0, wh_h, wz0],
-            to: [wx1, wh_h, wz1],
+            from: [(wx0 - 1).max(0), wh_h, (wz0 - 1).max(0)],
+            to: [(wx1 + 1).min(max_x - 1), wh_h, (wz1 + 1).min(max_z - 1)],
             material: 4,
         });
     }
 
-    // Cover crates along courtyard lanes
+    // Grounded courtyard cover (crates + jersey barrier + hazard bollards)
     for (cx, cz) in [(mid_x - 4, z0 + 5), (mid_x + 4, z0 + 5), (mid_x - 3, mid_z - 1)] {
         spec.world.fills.push(FillBox3D { from: [cx, 1, cz], to: [cx + 1, 2.min(max_y - 1), cz + 1], material: 6 });
     }
+    spec.world.fills.push(FillBox3D {
+        from: [mid_x - 2, 1, z0 + 3],
+        to: [mid_x + 2, 1, z0 + 3],
+        material: 2,
+    });
+    for bx in [mid_x - 3, mid_x + 3] {
+        spec.world.fills.push(FillBox3D { from: [bx, 1, z0 + 3], to: [bx, 1, z0 + 3], material: 8 });
+    }
 
-    // Grounded outer-perimeter trees (kept outside walls & road)
+    // Natural perimeter pines/trees outside the dirt shoulder
     let trees = [
         (2, 4), (2, mid_z), (2, max_z - 5),
         (max_x - 4, 5), (max_x - 4, mid_z + 3), (max_x - 4, max_z - 4),
-        (x0 - 2, z0 + 2), (x1 + 2, z0 + 2), (x0 - 2, z1 - 2), (x1 + 2, z1 - 2),
+        (x0 - 3, z0 + 3), (x1 + 3, z0 + 3), (x0 - 3, z1 - 3), (x1 + 3, z1 - 3),
     ];
     for (tx, tz) in trees {
         if !(1..max_x - 2).contains(&tx) || !(1..max_z - 2).contains(&tz) {
-            continue;
-        }
-        if (mid_x - 3..=mid_x + 3).contains(&tx) && tz <= z0 + 1 {
             continue;
         }
         let trunk_h = 4.min(max_y - 1);
@@ -1663,17 +2752,31 @@ fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSp
             spec.world.fills.push(FillBox3D {
                 from: [(tx - 1).max(0), trunk_h, (tz - 1).max(0)],
                 to: [(tx + 1).min(max_x - 1), trunk_h, (tz + 1).min(max_z - 1)],
-                material: 5,
+                material: 13,
             });
             spec.world.fills.push(FillBox3D {
                 from: [tx, (trunk_h + 1).min(max_y - 1), tz],
                 to: [tx, (trunk_h + 1).min(max_y - 1), tz],
-                material: 4,
+                material: 5,
             });
         }
     }
 
-    // Spawn player right inside the south gate facing straight into the compound
+    // Spawn right inside south checkpoint facing straight toward the HQ
+    for run in igi_gameplay::igi_sector_stair_runs(mid_x, z0, z1, mid_z) {
+        for s in 0..run.steps {
+            let sx = run.start[0] + run.step_dir[0] * s;
+            let sz = run.start[2] + run.step_dir[1] * s;
+            let sy = (run.start[1] + s).min(max_y - 1);
+            if (1..max_x - 1).contains(&sx) && (1..max_z - 1).contains(&sz) {
+                spec.world.fills.push(FillBox3D {
+                    from: [sx, run.start[1], sz],
+                    to: [sx, sy, sz],
+                    material: run.material,
+                });
+            }
+        }
+    }
     let spawn_pos = [mid_x as f32, 1.0, (z0 + 2).min(z1 - 2) as f32];
     if let Some(first_spawn) = spec.world.spawns.first_mut() {
         first_spawn.pos = spawn_pos;
