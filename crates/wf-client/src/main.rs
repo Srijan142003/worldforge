@@ -390,6 +390,9 @@ fn shade_fog(rgb: [u8; 3], factor: f32, dist: f32) -> egui::Color32 {
 impl eframe::App for WorldForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         draw_character_studio_panel(ctx, &mut self.studio);
+        if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+            self.studio.open = !self.studio.open;
+        }
         let dt = ctx.input(|i| i.unstable_dt).min(0.05);
 
         let mut input = SimInput3D::default();
@@ -928,13 +931,15 @@ if ent.kind == "npc" {
                                 .fp_cam
                                 .to_camera_space(eye, [ent.pos[0], y_float, ent.pos[2]]);
                             if let Some(pos) = self.fp_cam.project_point(c, rect, focal) {
-                                let r = ((0.38 / dist) * focal).clamp(3.0, 44.0);
-                                painter.circle_filled(pos, r, egui::Color32::from_rgb(250, 204, 21));
-                                painter.circle_stroke(
-                                    pos,
-                                    r,
-                                    egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
-                                );
+                                let markers = [character_studio::PickupMarker {
+                                    id: ent.id.bytes().fold(0xcbf29ce484222325_u64, |acc, b| {
+                                        (acc ^ (b as u64)).wrapping_mul(0x100000001b3)
+                                    }),
+                                    screen_pos: [pos.x, pos.y],
+                                    view_depth: c[2].max(dist),
+                                    occluded: false,
+                                }];
+                                paint_fp_pickup_markers(&painter, &markers);
                             }
                         }
                     }
@@ -1435,13 +1440,7 @@ mod tests {
 }
 
 
-#[allow(dead_code)]
-fn _touch_studio_helpers() {
-    let _ = paint_fp_pickup_markers;
-}
 
-
-#[allow(dead_code)]
 fn paint_fp_pickup_markers(painter: &egui::Painter, markers: &[character_studio::PickupMarker]) {
     for marker in character_studio::sort_fp_pickup_markers(markers) {
         let pos = egui::pos2(marker.screen_pos[0], marker.screen_pos[1]);
