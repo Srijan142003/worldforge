@@ -341,7 +341,7 @@ impl Default for WorldForgeApp {
             checkpoint: None,
             fill_history: Vec::new(),
             camera: OrbitCamera::default(),
-            fp_cam: FirstPersonCamera::default(),
+            fp_cam: FirstPersonCamera { yaw_rad: std::f32::consts::FRAC_PI_2, ..FirstPersonCamera::default() },
             view_mode: ViewMode::FirstPerson,
             edit_mode: false,
             edit_material: 1,
@@ -361,11 +361,12 @@ impl Default for WorldForgeApp {
 
 fn material_rgb(mat: u8) -> [u8; 3] {
     match mat {
-        0 => [28, 32, 42],
-        1 => [108, 120, 140],
-        2 => [56, 189, 248],
-        3 => [239, 68, 68],
-        _ => [34, 197, 94],
+        0 => [48, 52, 56],    // Air / debug
+        1 => [72, 75, 78],    // Asphalt / gravel sector deck
+        2 => [118, 122, 116], // Weathered concrete walls / boost trim
+        3 => [86, 94, 78],    // Olive steel / watchtowers & hazard
+        4 => [58, 64, 70],    // Dark slate / HQ & roof caps
+        _ => [96, 100, 104],
     }
 }
 
@@ -378,11 +379,11 @@ fn shade(rgb: [u8; 3], factor: f32) -> egui::Color32 {
 }
 
 fn shade_fog(rgb: [u8; 3], factor: f32, dist: f32) -> egui::Color32 {
-    let fog_rgb = [22.0_f32, 30.0, 48.0];
-    let t = ((dist - 8.0) / 36.0).clamp(0.0, 0.78);
-    let r = (rgb[0] as f32 * factor).clamp(0.0, 255.0);
-    let g = (rgb[1] as f32 * factor).clamp(0.0, 255.0);
-    let b = (rgb[2] as f32 * factor).clamp(0.0, 255.0);
+    let fog_rgb = [58.0_f32, 66.0, 74.0];
+    let t = ((dist - 10.0) / 42.0).clamp(0.0, 0.88);
+    let r = (rgb[0] as f32) * factor;
+    let g = (rgb[1] as f32) * factor;
+    let b = (rgb[2] as f32) * factor;
     egui::Color32::from_rgb(
         (r * (1.0 - t) + fog_rgb[0] * t) as u8,
         (g * (1.0 - t) + fog_rgb[1] * t) as u8,
@@ -697,7 +698,7 @@ impl eframe::App for WorldForgeApp {
                         egui::pos2(rect.min.x, horizon_y.clamp(rect.min.y, rect.max.y)),
                         rect.max,
                     );
-                    painter.rect_filled(sky_rect, 0.0, egui::Color32::from_rgb(20, 32, 54));
+                    painter.rect_filled(sky_rect, 0.0, egui::Color32::from_rgb(54, 62, 70));
                     painter.rect_filled(gnd_rect, 0.0, egui::Color32::from_rgb(16, 20, 30));
 
                     let eye = [
@@ -1366,6 +1367,8 @@ impl WorldForgeApp {
             self.sim = fresh;
             self.fill_history.clear();
             self.modal_error = None;
+            self.fp_cam.yaw_rad = std::f32::consts::FRAC_PI_2;
+            self.fp_cam.pitch_rad = 0.0;
             self.status_msg = "Reset to Temp IGI Sector (192x192).".into();
         }
     }
@@ -1454,6 +1457,7 @@ mod tests {
 
 fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSpec3D {
     let mut spec = WorldSpec3D::starter();
+    spec.meta.name = format!("IGI Sector {}x{}", sector.width, sector.depth);
 
     let cs = spec.world.chunk_size.max(1);
     let bc = spec.world.bounds_chunks;
@@ -1461,12 +1465,11 @@ fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSp
     let max_y = (bc[1] * cs).max(1);
     let max_z = (bc[2] * cs).max(1);
 
-    let base_mat = spec.world.fills.first().map(|f| f.material).unwrap_or(1);
     spec.world.fills.clear();
     spec.world.fills.push(FillBox3D {
         from: [0, 0, 0],
         to: [max_x - 1, 0, max_z - 1],
-        material: base_mat,
+        material: 1,
     });
 
     let sx = sector.width.max(1) as f32;
@@ -1479,11 +1482,71 @@ fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSp
         let wz = (((z as f32) / sz) * (max_z as f32)).floor() as i32;
         let wy = (y + 1).min(max_y - 1);
         if (0..max_x).contains(&wx) && (0..max_z).contains(&wz) {
-            let mat = if y >= 4 { 3 } else { 2 };
+            let mat = if y >= 5 { 4 } else if y >= 3 { 3 } else { 2 };
             spec.world.fills.push(FillBox3D {
                 from: [wx, 1, wz],
                 to: [wx, wy, wz],
                 material: mat,
+            });
+        }
+    }
+
+    // South-gate pillars + overhead lintel
+    let mid_x = max_x / 2;
+    let mid_z = max_z / 2;
+    let gate_z = 2.min(max_z - 1);
+    for px in [mid_x - 2, mid_x + 2] {
+        if (0..max_x).contains(&px) {
+            spec.world.fills.push(FillBox3D {
+                from: [px, 1, gate_z],
+                to: [px, 4.min(max_y - 1), gate_z],
+                material: 3,
+            });
+        }
+    }
+    if max_y > 4 {
+        spec.world.fills.push(FillBox3D {
+            from: [(mid_x - 2).max(0), 4, gate_z],
+            to: [(mid_x + 2).min(max_x - 1), 4, gate_z],
+            material: 4,
+        });
+    }
+
+    // Central radar tower mast + cross-arms + roof cap
+    let mast_h = (max_y - 1).min(10);
+    spec.world.fills.push(FillBox3D {
+        from: [mid_x, 1, mid_z],
+        to: [mid_x, mast_h, mid_z],
+        material: 4,
+    });
+    if mast_h >= 7 {
+        spec.world.fills.push(FillBox3D {
+            from: [(mid_x - 2).max(0), mast_h - 2, mid_z],
+            to: [(mid_x + 2).min(max_x - 1), mast_h - 2, mid_z],
+            material: 3,
+        });
+        spec.world.fills.push(FillBox3D {
+            from: [mid_x, mast_h - 1, (mid_z - 1).max(0)],
+            to: [mid_x, mast_h - 1, (mid_z + 1).min(max_z - 1)],
+            material: 4,
+        });
+    }
+
+    // Flanking low compound bays (east/west warehouse silhouettes)
+    let bay_y = 3.min(max_y - 1);
+    for bx in [(mid_x - 9).max(1), (mid_x + 7).min(max_x - 3)] {
+        let z0 = (mid_z - 3).max(1);
+        let z1 = (mid_z + 2).min(max_z - 2);
+        spec.world.fills.push(FillBox3D {
+            from: [bx, 1, z0],
+            to: [(bx + 1).min(max_x - 2), bay_y, z1],
+            material: 2,
+        });
+        if bay_y + 1 < max_y {
+            spec.world.fills.push(FillBox3D {
+                from: [(bx - 1).max(0), bay_y + 1, (z0 - 1).max(0)],
+                to: [(bx + 2).min(max_x - 1), bay_y + 1, (z1 + 1).min(max_z - 1)],
+                material: 4,
             });
         }
     }
