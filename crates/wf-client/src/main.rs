@@ -313,6 +313,7 @@ fn rig_limb_offsets_xz(
 
 struct WorldForgeApp {
     studio: character_studio::CharacterStudioState,
+    igi_sector: Option<wf_core::igi_sector::IgiSectorMap>,
     sim: CpuSim3D,
     checkpoint: Option<wf_core::SimSnapshot3D>,
     fill_history: Vec<Vec<FillBox3D>>,
@@ -331,9 +332,10 @@ struct WorldForgeApp {
 
 impl Default for WorldForgeApp {
     fn default() -> Self {
-        let spec = WorldSpec3D::starter();
+        let initial_sector = wf_core::igi_sector::IgiSectorMap::generate_temp_igi(20261224, 192, 192);
+        let spec = build_igi_starter_spec(&initial_sector);
         let json_buf = serde_json::to_string_pretty(&spec).unwrap_or_default();
-        let sim = CpuSim3D::new(spec).expect("starter spec valid");
+        let sim = CpuSim3D::new(spec).expect("igi sector spec valid");
         Self {
             sim,
             checkpoint: None,
@@ -352,6 +354,7 @@ impl Default for WorldForgeApp {
                     .into(),
             save_path: "world_v2.json".into(),
             studio: character_studio::CharacterStudioState::default(),
+            igi_sector: Some(initial_sector),
         }
     }
 }
@@ -937,7 +940,9 @@ if ent.kind == "npc" {
                                     }),
                                     screen_pos: [pos.x, pos.y],
                                     view_depth: c[2].max(dist),
-                                    occluded: false,
+                                    occluded: self.igi_sector.as_ref().is_some_and(|s| {
+                                        s.is_occluded(eye, [ent.pos[0], y_float, ent.pos[2]])
+                                    }),
                                 }];
                                 paint_fp_pickup_markers(&painter, &markers);
                             }
@@ -1352,13 +1357,16 @@ impl WorldForgeApp {
     }
 
     fn reset_world(&mut self) {
-        let spec = WorldSpec3D::starter();
+        let sector = self
+            .igi_sector
+            .get_or_insert_with(|| wf_core::igi_sector::IgiSectorMap::generate_temp_igi(20261224, 192, 192));
+        let spec = build_igi_starter_spec(sector);
         self.json_buf = serde_json::to_string_pretty(&spec).unwrap_or_default();
         if let Ok(fresh) = CpuSim3D::new(spec) {
             self.sim = fresh;
             self.fill_history.clear();
             self.modal_error = None;
-            self.status_msg = "Reset to SkyVoxel Starter.".into();
+            self.status_msg = "Reset to Temp IGI Sector (192x192).".into();
         }
     }
 
@@ -1440,6 +1448,64 @@ mod tests {
 }
 
 
+
+
+#[allow(dead_code)]
+
+fn build_igi_starter_spec(sector: &wf_core::igi_sector::IgiSectorMap) -> WorldSpec3D {
+    let mut spec = WorldSpec3D::starter();
+
+    let cs = spec.world.chunk_size.max(1);
+    let bc = spec.world.bounds_chunks;
+    let max_x = (bc[0] * cs).max(1);
+    let max_y = (bc[1] * cs).max(1);
+    let max_z = (bc[2] * cs).max(1);
+
+    let base_mat = spec.world.fills.first().map(|f| f.material).unwrap_or(1);
+    spec.world.fills.clear();
+    spec.world.fills.push(FillBox3D {
+        from: [0, 0, 0],
+        to: [max_x - 1, 0, max_z - 1],
+        material: base_mat,
+    });
+
+    let sx = sector.width.max(1) as f32;
+    let sz = sector.depth.max(1) as f32;
+    for &(x, y, z) in &sector.solids {
+        if y < 0 {
+            continue;
+        }
+        let wx = (((x as f32) / sx) * (max_x as f32)).floor() as i32;
+        let wz = (((z as f32) / sz) * (max_z as f32)).floor() as i32;
+        let wy = (y + 1).min(max_y - 1);
+        if (0..max_x).contains(&wx) && (0..max_z).contains(&wz) {
+            let mat = if y >= 4 { 3 } else { 2 };
+            spec.world.fills.push(FillBox3D {
+                from: [wx, 1, wz],
+                to: [wx, wy, wz],
+                material: mat,
+            });
+        }
+    }
+
+    let spawn = igi_south_gate_spawn(sector);
+    let sp_x = (((spawn[0]) / sx) * (max_x as f32)).clamp(1.0, (max_x - 2) as f32);
+    let sp_z = (((spawn[2].max(1.0)) / sz) * (max_z as f32)).clamp(1.0, (max_z - 2) as f32);
+    if let Some(first_spawn) = spec.world.spawns.first_mut() {
+        first_spawn.pos = [sp_x, 1.0, sp_z];
+    } else {
+        spec.world.spawns.push(wf_core::Spawn3D {
+            pos: [sp_x, 1.0, sp_z],
+            team: "alpha".into(),
+        });
+    }
+    spec
+}
+
+fn igi_south_gate_spawn(sector: &wf_core::igi_sector::IgiSectorMap) -> [f32; 3] {
+    let mid_x = (sector.width as f32) * 0.5;
+    [mid_x, 1.75, -3.5]
+}
 
 fn paint_fp_pickup_markers(painter: &egui::Painter, markers: &[character_studio::PickupMarker]) {
     for marker in character_studio::sort_fp_pickup_markers(markers) {
