@@ -3,3 +3,7 @@
 *.swo
 *~
 .DS_Store
+
+# Release packaging artifacts
+/dist/
+/*.tar.gz
