@@ -1041,6 +1041,22 @@ impl CpuSim3D {
             self.respawn_player();
         }
 
+        // Anti-body-clip terrain clamp: keep player above solid voxel column & inside safe sector margin
+        let bx = self.player_pos[0].floor() as i32;
+        let bz = self.player_pos[2].floor() as i32;
+        let foot_voxel_y = self.player_pos[1].floor() as i32;
+        if foot_voxel_y >= 0 && self.material_at(bx, foot_voxel_y, bz) != 0 {
+            let mut top_y = foot_voxel_y;
+            while top_y < foot_voxel_y + 6 && self.material_at(bx, top_y + 1, bz) != 0 {
+                top_y += 1;
+            }
+            let eject_y = (top_y + 1) as f32;
+            if eject_y - self.player_pos[1] <= 3.0 {
+                self.player_pos[1] = eject_y;
+                self.player_vel_y = self.player_vel_y.max(0.0);
+                self.grounded = true;
+            }
+        }
         // Final anti-under-deck clamp: lift sub-deck Y above any solid stack or floor datum
         let cx = self.player_pos[0].floor() as i32;
         let cz = self.player_pos[2].floor() as i32;
@@ -1350,6 +1366,34 @@ mod tests {
         assert_eq!(sim.last_event, TileEvent3D::HazardRespawn);
         assert_eq!(sim.respawns, 2);
         assert!(sim.picked_up_ids.contains("core_2"));
+    }
+
+    #[test]
+    fn step_frame_ejects_player_above_shallow_overlapping_solid_block() {
+        let spec = WorldSpec3D::starter();
+        let mut sim = CpuSim3D::new(spec).expect("CpuSim3D::new should succeed");
+
+        let bx = 10_i32;
+        let bz = 10_i32;
+        sim.apply_fill_box(FillBox3D {
+            from: [bx, 1, bz],
+            to: [bx, 2, bz],
+            material: 1,
+        });
+
+        sim.player_pos = [bx as f32 + 0.5, 1.5, bz as f32 + 0.5];
+        sim.player_vel_xz = [0.0, 0.0];
+        sim.player_vel_y = -2.0;
+
+        sim.step_frame(0.05, SimInput3D::default());
+
+        assert!(
+            sim.player_pos[1] >= 3.0,
+            "expected player_pos[1] to eject above solid stack y=1..=2, got {}",
+            sim.player_pos[1]
+        );
+        assert!(sim.grounded);
+        assert!(sim.player_vel_y >= 0.0);
     }
 
     #[test]
