@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build stripped wf-client
+        run: cargo build --release -p wf-client
+      - name: Package Linux archive
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="worldforge-${TAG}-linux-x86_64"
+          mkdir -p "artifacts/${PKG}"
+          cp target/release/wf-client README.md world_v2.json skyspire_ascent.json "artifacts/${PKG}/"
+          tar -C artifacts -czf "artifacts/${PKG}.tar.gz" "${PKG}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: artifacts/*.tar.gz
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build stripped wf-client.exe
+        run: cargo build --release -p wf-client
+      - name: Package Windows archive
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $pkg = "worldforge-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "artifacts\$pkg" | Out-Null
+          Copy-Item target\release\wf-client.exe, README.md, world_v2.json, skyspire_ascent.json "artifacts\$pkg\"
+          Compress-Archive -Path "artifacts\$pkg" -DestinationPath "artifacts\$pkg.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: artifacts/*.zip
+
+  publish:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
