@@ -1,9 +1,11 @@
 [package]
+default-run = "wf-football"
 name = "wf-client"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+wf-football = { path = "../wf-football" }
 eframe = "0.33"
 egui = "0.33"
 serde_json = "1.0"
