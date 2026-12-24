@@ -312,6 +312,7 @@ fn rig_limb_offsets_xz(
 }
 
 struct WorldForgeApp {
+    studio: character_studio::CharacterStudioState,
     sim: CpuSim3D,
     checkpoint: Option<wf_core::SimSnapshot3D>,
     fill_history: Vec<Vec<FillBox3D>>,
@@ -350,6 +351,7 @@ impl Default for WorldForgeApp {
                 "FP 3D: WASD move | Drag look (or Q/R turn) | Space jump | Shift dash | F talk"
                     .into(),
             save_path: "world_v2.json".into(),
+            studio: character_studio::CharacterStudioState::default(),
         }
     }
 }
@@ -387,6 +389,7 @@ fn shade_fog(rgb: [u8; 3], factor: f32, dist: f32) -> egui::Color32 {
 
 impl eframe::App for WorldForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        draw_character_studio_panel(ctx, &mut self.studio);
         let dt = ctx.input(|i| i.unstable_dt).min(0.05);
 
         let mut input = SimInput3D::default();
@@ -1429,4 +1432,71 @@ mod tests {
         assert!(quad_is_backfacing_cam(&outward));
         assert!(!quad_is_backfacing_cam(&inward));
     }
+}
+
+
+#[allow(dead_code)]
+fn _touch_studio_helpers() {
+    let _ = paint_fp_pickup_markers;
+}
+
+
+#[allow(dead_code)]
+fn paint_fp_pickup_markers(painter: &egui::Painter, markers: &[character_studio::PickupMarker]) {
+    for marker in character_studio::sort_fp_pickup_markers(markers) {
+        let pos = egui::pos2(marker.screen_pos[0], marker.screen_pos[1]);
+        let radius = (10.0 / marker.view_depth.max(0.5)).clamp(3.0, 9.0);
+        painter.circle_filled(pos, radius, egui::Color32::from_rgb(245, 210, 50));
+        let _ = marker.id;
+    }
+}
+
+fn draw_character_studio_panel(ctx: &egui::Context, studio: &mut character_studio::CharacterStudioState) {
+    if !studio.open {
+        return;
+    }
+    egui::SidePanel::right("character_studio_panel")
+        .resizable(true)
+        .default_width(300.0)
+        .show(ctx, |ui| {
+            ui.heading("Character Studio");
+            ui.separator();
+
+            ui.text_edit_singleline(&mut studio.spec.name);
+            ui.text_edit_singleline(&mut studio.spec.archetype);
+            ui.text_edit_singleline(&mut studio.spec.faction);
+
+            ui.add(egui::Slider::new(&mut studio.spec.height_scale, 0.75..=1.35).text("Height"));
+            ui.add(egui::Slider::new(&mut studio.spec.torso_width, 0.65..=1.55).text("Torso W"));
+            ui.add(egui::Slider::new(&mut studio.spec.torso_depth, 0.65..=1.45).text("Torso D"));
+            ui.add(egui::Slider::new(&mut studio.spec.shoulder_ratio, 0.75..=1.40).text("Shoulders"));
+            ui.add(egui::Slider::new(&mut studio.spec.limb_length, 0.75..=1.30).text("Limbs"));
+            ui.add(egui::Slider::new(&mut studio.spec.head_scale, 0.75..=1.25).text("Head"));
+
+            ui.separator();
+            ui.add(egui::Slider::new(&mut studio.npc_variance, 0.0..=1.0).text("NPC Variance"));
+            ui.add(egui::Slider::new(&mut studio.npc_batch_count, 1..=16).text("Batch Size"));
+
+            if ui.button("Randomize Similar").clicked() {
+                studio.randomize_similar_npcs();
+            }
+
+            if !studio.generated_npcs.is_empty() {
+                ui.label(format!("Generated: {}", studio.generated_npcs.len()));
+                for (idx, npc) in studio.generated_npcs.iter().enumerate() {
+                    let selected = studio.selected_npc == Some(idx);
+                    if ui.selectable_label(selected, &npc.name).clicked() {
+                        studio.selected_npc = Some(idx);
+                        studio.spec = npc.clone();
+                    }
+                }
+            }
+
+            ui.separator();
+            let json = studio.export_preset_json();
+            if ui.button("Copy Preset JSON").clicked() {
+                ctx.copy_text(json.clone());
+            }
+            ui.small(json);
+        });
 }
