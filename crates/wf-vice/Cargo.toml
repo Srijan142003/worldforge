@@ -1,0 +1,9 @@
+[package]
+name = "wf-vice"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wf-render-wgpu = { path = "../wf-render-wgpu" }
+
+eframe = "0.33"

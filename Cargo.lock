@@ -3316,6 +3316,7 @@ dependencies = [
  "serde_json",
  "wf-core",
  "wf-football",
+ "wf-render-wgpu",
 ]
 
 [[package]]
@@ -3334,6 +3335,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wf-realm"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "wf-render-wgpu",
+]
+
+[[package]]
 name = "wf-render-wgpu"
 version = "0.1.0"
 dependencies = [
@@ -3348,6 +3357,14 @@ dependencies = [
  "serde",
  "serde_json",
  "wf-core",
+]
+
+[[package]]
+name = "wf-vice"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "wf-render-wgpu",
 ]
 
 [[package]]
