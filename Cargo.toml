@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/wf-football",
+  "crates/wf-render-wgpu",
     "crates/wf-core",
     "crates/wf-client",
     "crates/wf-sync",
