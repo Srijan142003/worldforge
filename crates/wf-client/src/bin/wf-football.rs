@@ -1,7 +1,8 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Vec2};
 use std::time::Instant;
 use wf_core::SimInput3D;
-use wf_football::VoxelFootballEngine;
+use wf_football::{compute_pass_velocity, regulation_pitch_bounds, step_match_upgrade, switch_nearest_player, MatchUpgradeState, PassKind, VoxelFootballEngine};
+use wf_render_wgpu::{build_frame_plan, ChunkConfig, RenderBackend};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CamMode {
@@ -62,6 +63,10 @@ struct FootballApp {
     cam_eye: [f32; 3],
     cam_target: [f32; 3],
     cam_initialized: bool,
+    render_backend: RenderBackend,
+    chunk_cfg: ChunkConfig,
+    active_chunks: usize,
+    match_upgrade: MatchUpgradeState,
 }
 
 impl FootballApp {
@@ -144,7 +149,14 @@ impl FootballApp {
         list
     }
 
-    fn new() -> Result<Self, String> {
+    fn squad_positions(&self) -> Vec<[f32; 3]> {
+        if self.squad.is_empty() {
+            return Vec::new();
+        }
+        self.squad.iter().map(|m| m.pos).collect()
+    }
+
+    fn new(render_backend: RenderBackend) -> Result<Self, String> {
         let engine = VoxelFootballEngine::new_default_pitch()?;
         let prev_total_goals = engine.state.home_score + engine.state.away_score;
         let squad = Self::build_squad(&engine);
@@ -165,6 +177,10 @@ impl FootballApp {
             cam_eye: [0.0; 3],
             cam_target: [0.0; 3],
             cam_initialized: false,
+            render_backend,
+            chunk_cfg: ChunkConfig::from_env(),
+            active_chunks: 0,
+            match_upgrade: MatchUpgradeState::default(),
         })
     }
 
@@ -523,7 +539,7 @@ fn push_roblox_character(
     let base_y = m.pos[1];
     let swing = m.anim_phase.sin() * 0.62;
     let scale = if m.is_keeper { 1.38 } else { 1.34 };
-    let outline = 55;
+    let outline = 0;
 
     push_box_faces(
         faces,
@@ -924,6 +940,26 @@ impl eframe::App for FootballApp {
                 ui.colored_label(Color32::from_rgb(245, 95, 105), format!("{} AWAY", self.engine.state.away_score));
                 ui.separator();
                 ui.label(format!("Clock: {:.1}s", self.engine.state.clock_sec));
+                ui.label(format!("GPU Plan: {} ({} ch)", self.render_backend.label(), self.active_chunks));
+                let (pmin, pmax) = regulation_pitch_bounds();
+                let pitch_w = (pmax[0] - pmin[0]) as i32;
+                let pitch_d = (pmax[2] - pmin[2]) as i32;
+                let stam = self.match_upgrade.stamina.get(self.match_upgrade.controlled_idx).copied().unwrap_or(100.0);
+                ui.label(format!("Pitch: {}x{}m | {:?} | Stamina: {:.0}% | Event: {}", pitch_w, pitch_d, self.match_upgrade.phase, stam, self.match_upgrade.last_event));
+                if ui.button("Switch (Tab)").clicked() {
+                    let pts: Vec<[f32; 3]> = self.squad_positions();
+                    self.match_upgrade.controlled_idx = switch_nearest_player(&pts, self.engine.state.ball.pos, Some(0));
+                }
+                if ui.button("Pass (X)").clicked() {
+                    let b = self.engine.state.ball.pos;
+                    let p = self.squad_positions().get(self.match_upgrade.controlled_idx).copied().unwrap_or(b);
+                    self.engine.state.ball.vel = compute_pass_velocity(p, [b[0] + 12.0, b[1], b[2]], PassKind::Ground, 24.0_f32);
+                }
+                if ui.button("Through (Q)").clicked() {
+                    let b = self.engine.state.ball.pos;
+                    let p = self.squad_positions().get(self.match_upgrade.controlled_idx).copied().unwrap_or(b);
+                    self.engine.state.ball.vel = compute_pass_velocity(p, [b[0] + 20.0, b[1], b[2]], PassKind::Through, 24.0_f32);
+                }
                 ui.separator();
                 if ui.button(format!("Cam: {} (C)", self.cam_mode.label())).clicked() {
                     self.cam_mode = self.cam_mode.next();
@@ -955,6 +991,31 @@ impl eframe::App for FootballApp {
                 let painter = ui.painter_at(rect);
 
                 let (eye, target, fov_y) = self.camera_pose(dt);
+                let identity = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                let plan = build_frame_plan(self.render_backend, target, self.chunk_cfg, identity);
+                self.active_chunks = plan.chunks.len();
+                let pts: Vec<[f32; 3]> = self.squad_positions();
+                let sprint = [ctx.input(|i| i.modifiers.shift); 10];
+                step_match_upgrade(&mut self.match_upgrade, self.engine.state.clock_sec, self.engine.state.ball.pos, &pts, sprint, dt);
+                if !self.squad.is_empty() {
+                    let mut ai_pts: Vec<[f32; 3]> = self.squad.iter().map(|m| m.pos).collect();
+                    if let Some(ev) = wf_football::step_opponent_ai(
+                        &mut ai_pts,
+                        self.engine.state.ball.pos,
+                        &mut self.engine.state.ball.vel,
+                        dt,
+                    ) {
+                        self.match_upgrade.last_event = ev;
+                    }
+                    for (m, pos) in self.squad.iter_mut().zip(ai_pts.into_iter()) {
+                        m.pos = pos;
+                    }
+                }
                 let forward = norm3(sub3(target, eye));
                 let right = norm3(cross3(forward, [0.0, 1.0, 0.0]));
                 let up = cross3(right, forward);
@@ -1205,7 +1266,8 @@ impl eframe::App for FootballApp {
 }
 
 fn main() -> Result<(), String> {
-    let app = FootballApp::new()?;
+    let render_backend = RenderBackend::from_env_or_args(std::env::args());
+    let app = FootballApp::new(render_backend)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1240.0, 780.0])

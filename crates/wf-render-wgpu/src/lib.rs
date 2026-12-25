@@ -1,5 +1,43 @@
 use bytemuck::{Pod, Zeroable};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderBackend {
+    EguiPainter,
+    WgpuHardware,
+}
+
+impl RenderBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EguiPainter => "egui-painter",
+            Self::WgpuHardware => "wgpu-hardware",
+        }
+    }
+
+    pub fn from_env_or_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for arg in args {
+            match arg.as_ref() {
+                "--wgpu" | "--backend=wgpu" => return Self::WgpuHardware,
+                "--egui" | "--software" | "--backend=egui" => return Self::EguiPainter,
+                _ => {}
+            }
+        }
+        match std::env::var("WF_RENDER_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "wgpu" | "gpu" | "hardware" => Self::WgpuHardware,
+            _ => Self::EguiPainter,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChunkCoord {
     pub cx: i32,
@@ -8,7 +46,7 @@ pub struct ChunkCoord {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ChunkConfig {
-    /// World units per chunk edge (e.g., 16.0 or 32.0).
+    /// World units per chunk edge (e.g., 16.0 or 24.0).
     pub chunk_size: f32,
     /// Chebyshev radius in chunks around the camera/focus point.
     pub view_radius: i32,
@@ -18,7 +56,7 @@ pub struct ChunkConfig {
 
 impl Default for ChunkConfig {
     fn default() -> Self {
-        Self::from_view_distance(24.0, 6)
+        Self::from_view_distance(24.0, 9)
     }
 }
 
@@ -30,6 +68,20 @@ impl ChunkConfig {
             view_radius: view_radius.max(1),
             far_plane: span.max(220.0),
         }
+    }
+
+    pub fn from_env() -> Self {
+        let chunk_size = std::env::var("WF_CHUNK_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| *v >= 8.0)
+            .unwrap_or(24.0);
+        let view_radius = std::env::var("WF_VIEW_RADIUS")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|v| *v >= 1)
+            .unwrap_or(9);
+        Self::from_view_distance(chunk_size, view_radius)
     }
 }
 
@@ -85,6 +137,31 @@ pub struct SceneUniforms {
     pub view_proj: [[f32; 4]; 4],
     pub light_dir_fog_start: [f32; 4],
     pub fog_color_end: [f32; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct FramePlan {
+    pub backend: RenderBackend,
+    pub chunks: Vec<ChunkCoord>,
+    pub uniforms: SceneUniforms,
+}
+
+pub fn build_frame_plan(
+    backend: RenderBackend,
+    focus: [f32; 3],
+    cfg: ChunkConfig,
+    view_proj: [[f32; 4]; 4],
+) -> FramePlan {
+    let fog_start = cfg.far_plane * 0.45;
+    FramePlan {
+        backend,
+        chunks: visible_chunks(focus, cfg),
+        uniforms: SceneUniforms {
+            view_proj,
+            light_dir_fog_start: [0.45, 0.82, 0.35, fog_start],
+            fog_color_end: [0.06, 0.10, 0.18, cfg.far_plane],
+        },
+    }
 }
 
 pub const STADIUM_SHADER_SOURCE: &str = include_str!("stadium.wgsl");
@@ -143,5 +220,13 @@ mod tests {
         let chunks = visible_chunks([12.0, 0.0, 12.0], cfg);
         assert_eq!(chunks.len(), 25);
         assert_eq!(chunks[0], ChunkCoord { cx: 0, cz: 0 });
+    }
+
+    #[test]
+    fn backend_selection_prefers_cli_over_default() {
+        let b = RenderBackend::from_env_or_args(["wf-football", "--wgpu"]);
+        assert_eq!(b, RenderBackend::WgpuHardware);
+        let plan = build_frame_plan(b, [0.0, 0.0, 0.0], ChunkConfig::from_view_distance(24.0, 1), [[0.0; 4]; 4]);
+        assert_eq!(plan.chunks.len(), 9);
     }
 }

@@ -6,6 +6,7 @@ edition = "2021"
 
 [dependencies]
 wf-football = { path = "../wf-football" }
+wf-render-wgpu = { path = "../wf-render-wgpu" }
 eframe = "0.33"
 egui = "0.33"
 serde_json = "1.0"

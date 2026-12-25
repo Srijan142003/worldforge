@@ -146,19 +146,17 @@ impl IgiSectorMap {
         };
 
         let mut placements = Vec::new();
-        let mut instance_id = 1_u64;
         for (i, zone) in zones.iter().enumerate() {
             let cx = (zone.min_xz[0] + zone.max_xz[0]) / 2;
             let cz = (zone.min_xz[1] + zone.max_xz[1]) / 2;
             placements.push(PlacedMatrixEntity {
-                instance_id,
+                instance_id: (i as u64) + 1,
                 blueprint_id: if i == 3 { "command_console_mk1" } else { "supply_crate_3d" }.into(),
                 origin: [cx, zone.elevation, cz],
                 yaw: CardinalYaw::from_steps((next_u64() % 4) as u8),
                 state_flags: 0,
                 cell_overrides: Default::default(),
             });
-            instance_id += 1;
         }
 
         let pickups = zones

@@ -65,7 +65,7 @@ impl EntityBlueprint {
         if self.id.trim().is_empty() {
             return Err("blueprint id must not be empty");
         }
-        if self.dims.iter().any(|&d| d == 0) {
+        if self.dims.contains(&0) {
             return Err("blueprint dimensions must be >= 1");
         }
         let expected = (self.dims[0] as usize)

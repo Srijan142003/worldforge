@@ -266,3 +266,222 @@ mod tests {
         assert_eq!(eng.state.home_score, 1);
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchPhase {
+    FirstHalf,
+    HalfTime,
+    SecondHalf,
+    FullTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetPiece {
+    OpenPlay,
+    KickOff,
+    GoalKick,
+    CornerKick,
+    ThrowIn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassKind {
+    Ground,
+    Through,
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchUpgradeState {
+    pub phase: MatchPhase,
+    pub set_piece: SetPiece,
+    pub half_length_sec: f32,
+    pub controlled_idx: usize,
+    pub stamina: [f32; 10],
+    pub shot_charge: f32,
+    pub charging_shot: bool,
+    pub offside_warning: bool,
+    pub last_event: &'static str,
+}
+
+impl Default for MatchUpgradeState {
+    fn default() -> Self {
+        Self {
+            phase: MatchPhase::FirstHalf,
+            set_piece: SetPiece::KickOff,
+            half_length_sec: 180.0,
+            controlled_idx: 0,
+            stamina: [100.0; 10],
+            shot_charge: 0.0,
+            charging_shot: false,
+            offside_warning: false,
+            last_event: "Kickoff",
+        }
+    }
+}
+
+pub const REGULATION_PITCH_HALF_X: f32 = 52.5;
+pub const REGULATION_PITCH_HALF_Z: f32 = 34.0;
+pub const REGULATION_GOAL_HALF_WIDTH: f32 = 3.66;
+pub const REGULATION_GOAL_HEIGHT: f32 = 2.44;
+
+pub fn regulation_pitch_bounds() -> ([f32; 3], [f32; 3]) {
+    (
+        [-REGULATION_PITCH_HALF_X, 0.0, -REGULATION_PITCH_HALF_Z],
+        [REGULATION_PITCH_HALF_X, 12.0, REGULATION_PITCH_HALF_Z],
+    )
+}
+
+pub fn switch_nearest_player(players: &[[f32; 3]], ball_pos: [f32; 3], team_filter: Option<usize>) -> usize {
+    players
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| team_filter.map(|t| (i / 5) == t).unwrap_or(true))
+        .min_by(|(_, a), (_, b)| {
+            let da = (a[0] - ball_pos[0]).powi(2) + (a[2] - ball_pos[2]).powi(2);
+            let db = (b[0] - ball_pos[0]).powi(2) + (b[2] - ball_pos[2]).powi(2);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+pub fn compute_pass_velocity(
+    from: [f32; 3],
+    target: [f32; 3],
+    kind: PassKind,
+    power: f32,
+) -> [f32; 3] {
+    let dx = target[0] - from[0];
+    let dz = target[2] - from[2];
+    let dist = (dx * dx + dz * dz).sqrt().max(0.001);
+    let nx = dx / dist;
+    let nz = dz / dist;
+    let speed = match kind {
+        PassKind::Ground => (14.0 + power * 0.65).min(34.0),
+        PassKind::Through => (18.0 + power * 0.75).min(40.0),
+    };
+    let vy = match kind {
+        PassKind::Ground => 0.6,
+        PassKind::Through => (dist * 0.14).clamp(4.0, 11.5),
+    };
+    [nx * speed, vy, nz * speed]
+}
+
+pub fn step_match_upgrade(
+    match_state: &mut MatchUpgradeState,
+    clock_sec: f32,
+    ball_pos: [f32; 3],
+    players: &[[f32; 3]],
+    sprinting: [bool; 10],
+    dt: f32,
+) {
+    for i in 0..match_state.stamina.len().min(players.len()) {
+        if sprinting.get(i).copied().unwrap_or(false) {
+            match_state.stamina[i] = (match_state.stamina[i] - 11.5 * dt).max(12.0);
+        } else {
+            match_state.stamina[i] = (match_state.stamina[i] + 5.2 * dt).min(100.0);
+        }
+    }
+
+    if match_state.charging_shot {
+        match_state.shot_charge = (match_state.shot_charge + 0.85 * dt).clamp(0.15, 1.0);
+    }
+
+    if clock_sec >= match_state.half_length_sec && match_state.phase == MatchPhase::FirstHalf {
+        match_state.phase = MatchPhase::HalfTime;
+        match_state.last_event = "Half-Time";
+    } else if clock_sec >= match_state.half_length_sec * 2.0 && match_state.phase == MatchPhase::SecondHalf {
+        match_state.phase = MatchPhase::FullTime;
+        match_state.last_event = "Full-Time";
+    }
+
+    if ball_pos[2].abs() > REGULATION_PITCH_HALF_Z {
+        match_state.set_piece = SetPiece::ThrowIn;
+        match_state.last_event = "Throw-In";
+    } else if ball_pos[0].abs() > REGULATION_PITCH_HALF_X {
+        let in_goal = ball_pos[2].abs() <= REGULATION_GOAL_HALF_WIDTH && ball_pos[1] <= REGULATION_GOAL_HEIGHT;
+        match_state.set_piece = if in_goal { SetPiece::KickOff } else { SetPiece::GoalKick };
+        match_state.last_event = if in_goal { "Goal!" } else { "Goal Kick" };
+    }
+}
+
+#[cfg(test)]
+mod fifa_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn regulation_bounds_match_105_by_68() {
+        let (min, max) = regulation_pitch_bounds();
+        assert!((max[0] - min[0] - 105.0).abs() < 1e-3);
+        assert!((max[2] - min[2] - 68.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn through_pass_adds_loft_and_switches_nearest() {
+        let v = compute_pass_velocity([0.0, 0.5, 0.0], [20.0, 0.5, 0.0], PassKind::Through, 24.0);
+        assert!(v[0] > 18.0 && v[1] >= 4.0);
+        let players = [
+            [-20.0, 0.0, 0.0],
+            [18.0, 0.0, 2.0],
+            [5.0, 0.0, -4.0],
+        ];
+        assert_eq!(switch_nearest_player(&players, [19.0, 0.0, 1.0], None), 1);
+    }
+}
+
+
+pub fn step_opponent_ai(
+    squad_pos: &mut [[f32; 3]],
+    ball_pos: [f32; 3],
+    ball_vel: &mut [f32; 3],
+    dt: f32,
+) -> Option<&'static str> {
+    let away_indices: Vec<usize> = (5..squad_pos.len().min(10)).collect();
+    if away_indices.is_empty() {
+        return None;
+    }
+
+    // Closest away outfield player presses the ball aggressively
+    let chaser = *away_indices
+        .iter()
+        .skip(1) // index 5 is keeper
+        .min_by(|&&a, &&b| {
+            let da = (squad_pos[a][0] - ball_pos[0]).powi(2) + (squad_pos[a][2] - ball_pos[2]).powi(2);
+            let db = (squad_pos[b][0] - ball_pos[0]).powi(2) + (squad_pos[b][2] - ball_pos[2]).powi(2);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+
+    for &i in &away_indices {
+        let target = if i == 5 {
+            // Away goalkeeper tracks ball Z along the goal line
+            [squad_pos[i][0], squad_pos[i][1], ball_pos[2].clamp(-6.0, 6.0)]
+        } else if i == chaser {
+            ball_pos
+        } else {
+            // Other defenders hold shape and slide toward the ball
+            let anchor_x = squad_pos[i][0].clamp(4.0, 48.0);
+            [anchor_x, squad_pos[i][1], ball_pos[2] * 0.65]
+        };
+
+        let dx = target[0] - squad_pos[i][0];
+        let dz = target[2] - squad_pos[i][2];
+        let dist = (dx * dx + dz * dz).sqrt();
+        let speed = if i == chaser { 8.5 } else if i == 5 { 6.5 } else { 5.2 };
+        if dist > 0.25 {
+            squad_pos[i][0] += (dx / dist) * speed * dt;
+            squad_pos[i][2] += (dz / dist) * speed * dt;
+        }
+    }
+
+    // Tackle / clear if the chaser closes within reach
+    let cp = squad_pos[chaser];
+    let tdx = ball_pos[0] - cp[0];
+    let tdz = ball_pos[2] - cp[2];
+    if tdx * tdx + tdz * tdz < 1.6 * 1.6 {
+        ball_vel[0] = -16.0;
+        ball_vel[1] = 2.5;
+        ball_vel[2] = (cp[2] * -0.4).clamp(-6.0, 6.0);
+        return Some("Tackled!");
+    }
+    None
+}
