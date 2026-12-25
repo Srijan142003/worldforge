@@ -1177,7 +1177,7 @@ impl eframe::App for FootballApp {
                         if a_in && b_in {
                             out.push(b_pt);
                         } else if a_in && !b_in {
-                            let t = (near_z - da) / (db - da).max(1e-6);
+                            let t = (near_z - da) / (db - da).min(-1e-6);
                             out.push([
                                 a[0] + (b_pt[0] - a[0]) * t,
                                 a[1] + (b_pt[1] - a[1]) * t,
